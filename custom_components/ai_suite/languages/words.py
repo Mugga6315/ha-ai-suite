@@ -65,6 +65,7 @@ class Reads:
     follow_up_opener: str  # a word a follow-up may start with before its "and" (ok); bounded after only
     follow_up_and: str  # the word a follow-up starts with (and, what about); bounded after only
     there: str
+    why: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +75,7 @@ class Requests:
     half: str  # a half in a percent slot
     stop: str  # a request to stop
     negation: str
+    follow_up: frozenset[str]  # every word of a request that only continues the one before: on, louder, to, percent
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +150,34 @@ class Numbers:
 
 
 @dataclass(frozen=True, slots=True)
+class Levels:
+    """How a request says whether its number is a level or an amount to change one by (decider/levels.py)."""
+
+    higher: str  # comparatives for a higher level, sure after an amount: 20 percent brighter
+    lower: str  # comparatives for a lower level
+    up: str  # other words for a higher level, sure only with the amount's own word: up by 20 percent
+    down: str  # other words for a lower level
+    more: str  # words for an amount that leave the way open: more, less, further, another
+    at: str  # the word before a level: to 20 percent
+    by: str  # the word before an amount: by 20 percent
+
+
+@dataclass(frozen=True, slots=True)
+class Timers:
+    """How a request names a timer and says how long it runs (decider/timer.py); plain word lists."""
+
+    word: str  # the words for a timer
+    filler: frozenset[str]  # every other word of a request that only starts a timer: verbs, articles, prepositions
+    seconds: str
+    minutes: str
+    hours: str
+    one: str  # the words for one before a unit (a minute, an hour)
+    half: str  # a half before a unit
+    one_and_a_half: str
+    joins: str  # the word between two parts of one duration (and)
+
+
+@dataclass(frozen=True, slots=True)
 class Replies:
     """What AI Suite says itself: the decider's replies (decider/decision.py), a failed Emby start (tools/emby.py)."""
 
@@ -175,5 +205,7 @@ class Language:
     media: Media
     lights: Lights
     numbers: Numbers
+    levels: Levels
+    timers: Timers
     replies: Replies
     transliteration: dict[str, str] = field(default_factory=dict)  # letter -> its ASCII spelling, for file names

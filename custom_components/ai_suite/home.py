@@ -8,7 +8,7 @@ from typing import Any, cast
 
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import STATE_OFF, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -144,6 +144,28 @@ def unavailable_reason(hass: HomeAssistant, target: Target) -> str | None:
     state = hass.states.get(target.entity_id)
     if state is None or state.state == STATE_UNAVAILABLE:
         return f"{target.name} is not available right now"
+    return None
+
+
+def current_level(hass: HomeAssistant, entity_id: str, slot: str) -> float | None:
+    """The device's level now in the unit HA's intent slot takes (percent, degrees); None when it reports none."""
+    state = hass.states.get(entity_id)
+    if state is None:
+        return None
+    attributes = state.attributes
+    match slot:
+        case "brightness":
+            if state.state == STATE_OFF:
+                return 0
+            brightness = attributes.get("brightness")  # of 255
+            return None if brightness is None else brightness / 255 * 100
+        case "volume_level":
+            volume = attributes.get("volume_level")  # of 1
+            return None if volume is None else volume * 100
+        case "temperature":
+            return attributes.get("temperature")
+        case "position":
+            return attributes.get("current_position")
     return None
 
 

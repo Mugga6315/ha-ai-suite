@@ -86,7 +86,7 @@ class BrainAPI(llm.API):
             return compiled + new + failed
 
     async def async_compile_ahead(self) -> None:
-        """Compile changed rules right after they are written, so a decision agent's next turn does not wait.
+        """Compile the rules not compiled yet, so that a decision agent's next turn does not wait for them.
 
         Does nothing until a decision agent has asked for compiled rules, so other homes pay no extra model calls.
         """

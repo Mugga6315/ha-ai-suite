@@ -36,6 +36,12 @@ class HandOffNote:
         return f"Reply in {LANGUAGE_NAMES[self.language]}." if self.language else None
 
 
+def tool_sources(hass: HomeAssistant, settings: LoopSettings) -> list[str]:
+    """The LLM APIs the agent is set to use that Home Assistant has now."""
+    available = {api.id for api in llm.async_get_apis(hass)}
+    return [api for api in settings.llm_apis if api in available]
+
+
 async def async_answer_turn(
     hass: HomeAssistant,
     client: openai.AsyncOpenAI,
@@ -51,8 +57,7 @@ async def async_answer_turn(
     `agent_id`: the agent's subentry, which names its tools' API; `schedule`: where the agent's commands for later
     go, its tools added to the agent's; `hand_off`: the decider's note and reply language when it handed the turn off.
     """
-    available = {api.id for api in llm.async_get_apis(hass)}
-    sources = [api for api in settings.llm_apis if api in available]
+    sources = tool_sources(hass, settings)
     tools = AgentAPI(hass, agent_id, sources, settings.hidden_tools, schedule) if sources else None
     with (
         async_get_chat_session(hass, user_input.conversation_id, context=user_input.context) as session,

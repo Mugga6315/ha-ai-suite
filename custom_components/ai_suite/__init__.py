@@ -23,6 +23,7 @@ from .agent.schedule import (
 from .brain.llm_api import BrainAPI
 from .brain.setup import Brain, async_setup_brain
 from .const import CONF_LLM_URL, DOMAIN
+from .home_check import async_forget_home_check, async_setup_home_check
 from .monitor.setup import Monitor, async_setup_monitor
 from .servers import ServerError, list_models
 from .services import async_setup_services
@@ -86,6 +87,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AiSuiteConfigEntry) -> b
         llm=client, schedule=schedule, brain=brain, monitor=await async_setup_monitor(hass, entry)
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    async_setup_home_check(hass, entry)
     # Any change to the servers, the subentries or the options reloads the entry.
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     return True
@@ -99,6 +101,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: AiSuiteConfigEntry) -> 
 async def async_remove_entry(hass: HomeAssistant, entry: AiSuiteConfigEntry) -> None:
     """Forget the home's timers and commands and delete their store: added again later, it must not bring them back."""
     await async_remove_schedule(hass)
+    async_forget_home_check(hass)
 
 
 async def async_remove_config_entry_device(

@@ -160,6 +160,8 @@ def follow(rule: Rule, text: str, language: str | None, filled: Form) -> Form:
         if not _same_way(effect.action, filled.action, text):
             raise HandOff(f"a household rule's action against the request's: {rule.text}")
         filled = replace(filled, action=effect.action, action_from_rule=True)
+    if effect.limit is not None and filled.step:
+        raise HandOff(f"a household rule's limit, the request changes the level by an amount: {rule.text}")
     if effect.limit is not None and not _within(effect.limit, filled):
         raise HandOff(f"outside a household rule's limit: {rule.text}")
     return filled

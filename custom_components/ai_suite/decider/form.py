@@ -27,10 +27,12 @@ from .decision import (
     previous_user_text,
     spelled_out,
     state_text,
+    with_device,
     with_rules,
 )
 from .domains import CHANGE_DOMAINS, READABLE, SWITCHED
 from .forecast import FORECAST, FORECAST_DESCRIPTION
+from .levels import DOWN, UP, level_stated, stated_level, step_of
 from .lists import LIST_ACTIONS, LIST_STEP
 from .locks import lock_direction
 from .media import LOOKUP_TYPES, Media, kind_question, named_in
@@ -38,6 +40,7 @@ from .memory import REMEMBER, REMEMBER_DESCRIPTION
 from .naming import LIGHT_WORDS, is_a_light, named_only_by, names
 from .past import PAST, PAST_DESCRIPTION, STATISTIC_QUESTION
 from .rooms import names_a_room
+from .timer import TIMER, TIMER_DESCRIPTION
 from .turn import HandOff
 
 
@@ -161,9 +164,10 @@ ROUTES = {
     CHANGED: CHANGED_DESCRIPTION,
     REMEMBER: REMEMBER_DESCRIPTION,
     CHAT: CHAT_DESCRIPTION,
-    NO_ACTION: "anything else: a timer, a general question, or do something at a later time, after a delay or only "
-               "for a while (in 10 minutes, at 15:30, tonight, for an hour), or cancel or list something planned for "
-               "later",
+    TIMER: TIMER_DESCRIPTION,
+    NO_ACTION: "anything else: a general question, or do something with a device at a later time, after a delay or "
+               "only for a while (in 10 minutes, at 15:30, tonight, for an hour), or cancel, change or ask about a "
+               "timer or something planned for later",
 }
 
 # Words for a half in a percent slot.
@@ -188,11 +192,16 @@ class Form:
     action_from_rule: bool = False  # a household rule set the action (household.follow): it counts as the lock words
     room_named: bool = False  # a room word in the request or the user's turn before; else the room is a guess
     room_clear: bool = False  # the decider's room answer clears the run-off bar
+    step: int = 0  # levels.UP or DOWN: the value is an amount to change the level by; 0: the value is the level
+    follows: bool = False  # the device is the previous turn's, for a request that names nothing (follow_up.py)
 
     @property
     def names_room(self) -> bool:
-        """Whether the user named the form's room: a household rule only for requests without one does not apply."""
-        return self.room != NO_ROOM and self.room_named
+        """Whether the request has its room: a household rule only for requests without one does not apply.
+
+        A request that continues the previous turn has that turn's device, and so its room.
+        """
+        return self.follows or (self.room != NO_ROOM and self.room_named)
 
 
 def devices_for_form(entities: list[Candidate]) -> dict[str, Candidate]:
@@ -219,12 +228,19 @@ async def decider_form(
     threshold: float,
     language: asyncio.Task[str | None],
     rules: str | None = None,
+    last_device: str | None = None,
 ) -> Form:
     """The form answered by a decision model in steps of narrow choice questions.
 
     HandOff for an answer below `threshold`. `language`: the reply language the decider names, awaited only for an
-    unsure room. `rules`: the household's rules, shown only to the media type question.
+    unsure room. `rules`: the household's rules, shown only to the media type question. `last_device`: the label of
+    the previous turn's device when the request only continues that turn: the form is a command for that device
+    when the decider is sure of an action the device can do, else the form of any other request.
     """
+    if last_device is not None and (follow_up := await _follow_up_form(
+        client, state, text, devices, last_device, threshold
+    )) is not None:
+        return follow_up
     first = {
         "route": {"type": "choice", "instructions": "What does the user want?", "criteria": ROUTES},
         "room": {"type": "choice", "instructions": "Which room does the user name?", "criteria": _room_menu(areas)},
@@ -286,8 +302,31 @@ async def decider_form(
     room_wide = action in ROOM_ACTIONS and sure_room is not None and room_named and room_clear and \
         lights_in(devices, sure_room) > 1 and asks_for_lights(action, text) and \
         _sure(await _ask(client, state, {"scope": SCOPE_QUESTION}), "scope", threshold) == ALL_LIGHTS
-    return Form(False, action, room, device, _value_in(text, action), media, statistic, room_wide, change,
-                room_named=room_named, room_clear=room_clear)
+    action, value, step = _level_asked(action, text)
+    return Form(False, action, room, device, value, media, statistic, room_wide, change,
+                room_named=room_named, room_clear=room_clear, step=step)
+
+
+async def _follow_up_form(
+    client: DecisionClient, state: str, text: str, devices: dict[str, Candidate], last_device: str, threshold: float
+) -> Form | None:
+    """The form of a request that only continues the previous turn: a command for that turn's device.
+
+    Code knows such a request by its words (follow_up.continues_previous) and its device from the turn before, so
+    only the action is asked, with the device named in the state. None when the decider is not sure of an action
+    the device can do: the request then is one like any other (a stop for the music after a turn about a lamp).
+    """
+    device = devices[last_device]
+    answers = await _ask(client, with_device(state, device.name), {"action": _ACTION_QUESTION})
+    bar = _run_off(threshold)  # a few words say little: a wrong action would hit a device nobody named
+    try:
+        action = _action_answer(answers, text, device, bar)
+    except HandOff:
+        return None
+    if device.domain not in ACTIONS[action].domains:
+        return None
+    action, value, step = _level_asked(action, text)
+    return Form(False, action, NO_ROOM, last_device, value, step=step, follows=True)
 
 
 async def _stands_without_room(
@@ -338,6 +377,10 @@ async def _route(client: DecisionClient, state: str, answers: dict[str, dict], t
     return _sure(await _ask(client, state, {"route": question}), "route", _run_off(threshold))
 
 
+_ACTION_QUESTION = {"type": "choice", "instructions": "What does the user want done?",
+                    "criteria": {name: action.description for name, action in ACTIONS.items()}}
+
+
 async def _route_answers(
     client: DecisionClient,
     state: str,
@@ -350,8 +393,7 @@ async def _route_answers(
 ) -> tuple[str, str]:
     """The action and the device label for the route, from a second request of the route's own questions."""
     if route == CONTROL:
-        questions = {"action": {"type": "choice", "instructions": "What does the user want done?",
-                                "criteria": {name: action.description for name, action in ACTIONS.items()}},
+        questions = {"action": _ACTION_QUESTION,
                      "device": _device_question(_lights_if_asked(devices, text), text, areas, CONTROLLABLE, room)}
         answers = await _ask(client, state, questions)
         device = _device_answer(answers, threshold)
@@ -529,12 +571,39 @@ def _answer(answers: dict[str, dict], question: str) -> tuple[str, float]:
     return choice, float((answers[question].get("probabilities") or {}).get(choice, 0.0))
 
 
-def _value_in(text: str, action_name: str) -> int | None:
+# HA's volume steps take no amount: with a percent in the text the request sets the volume, to it or by it.
+_VOLUME_STEPS = {"volume_up": UP, "volume_down": DOWN}
+
+
+def _level_asked(action_name: str, text: str) -> tuple[str, int | None, int]:
+    """The action, the number it needs from the text, and whether that is the level or an amount (levels.step_of)."""
+    way = _VOLUME_STEPS.get(action_name)
+    if way is not None and value_in(text, "set_volume") is not None:
+        action_name = "set_volume"
+    value = value_in(text, action_name)
+    step = step_of(text) if value is not None else 0
+    if way is not None and value is not None:
+        if step not in (0, way):
+            raise HandOff(f"level: the words change it one way, the decider's action the other ({way})")
+        if not level_stated(text):
+            step = way  # no level in so many words: the percent is how far the decider's step goes
+    if step and ACTIONS[action_name].value_slot == "temperature" and _fraction_of_a_degree(text):
+        raise HandOff("level: an amount with a fraction of a degree, the form holds whole ones")
+    return action_name, value, step
+
+
+def _fraction_of_a_degree(text: str) -> bool:
+    temperature = parse_temperature(spelled_out(text))
+    return temperature is not None and temperature != round(temperature)
+
+
+def value_in(text: str, action_name: str) -> int | None:
     """The number an action needs, from the text (digits, number words or a half); None without one."""
     slot = ACTIONS[action_name].value_slot if action_name in ACTIONS else None
     text = spelled_out(text)
     if slot == "temperature":
-        temperature = parse_temperature(text)
+        # A level in so many words first: another number may be part of a device's name.
+        temperature = stated_level(text) or parse_temperature(text)
         return None if temperature is None else round(temperature)
     return parse_brightness(_HALF.sub("50 %", text)) if slot else None
 

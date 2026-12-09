@@ -12,7 +12,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er, intent
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .agent.schedule import TIMER_TOOL, Schedule, async_start_timer, time_left
+from .const import AGENT_PLATFORM, DOMAIN
 from .decider import command as decided
 from .decider.api import DONE, NOT_POSSIBLE, NOTHING_TO_DO
 from .decider.calendar import (
@@ -46,7 +47,7 @@ from .decider.lists import (
 from .decider.media import Media, type_found
 from .decider.past import STATISTIC_TYPES, past_note
 from .decider.turn import HandOff, Timings, describe
-from .home import read_calendars, state_words, unavailable_reason
+from .home import current_level, read_calendars, state_words, unavailable_reason
 from .monitor import recorder as monitor
 from .playback import async_started, names, now_playing, playback_of, unchanged
 from .volume import asked_by, async_volume_problem
@@ -62,6 +63,8 @@ RECORDER = "recorder"
 DAY = timedelta(days=1)
 # State changes read for a last-change question, newest first: enough for a busy sensor's days the recorder keeps.
 CHANGES_READ = 1000
+# The lowest level an amount leads to, by intent slot (a light dimmed by an amount stays on); None: no percent.
+_LEVEL_FLOORS: dict[str, int | None] = {"brightness": 1, "volume_level": 0, "position": 0, "temperature": None}
 CALENDAR_AHEAD = timedelta(days=AHEAD_DAYS)
 CALENDAR_BACK = timedelta(days=BACK_DAYS)
 # Media whose player shows an item inside it, not its name: a radio station's song on air, a playlist's track.
@@ -79,6 +82,7 @@ class HomeActions:
     user_input: conversation.ConversationInput
     timings: Timings
     entities: list[Candidate]  # the exposed devices
+    schedule: Schedule
     ask: Ask
 
     async def async_run(self, command: decided.Result) -> intent.IntentResponse:
@@ -93,6 +97,8 @@ class HomeActions:
                 return await self._forecast()
             case decided.CalendarRequest():
                 return await self._calendar()
+            case decided.TimerRequest():
+                return await self._timer(command)
             case decided.PastRequest():
                 return await self._past(command)
             case decided.ChangeRequest():
@@ -111,13 +117,32 @@ class HomeActions:
         return await self._act(command)
 
     async def _act(self, command: decided.Command) -> intent.IntentResponse:
+        before = None
+        if command.step:
+            command, before = self._at_new_level(command)
         response = await self._handle_intent(command.intent, command.slots, describe(command.target))
         asked = asked_by(command.intent, command.slots)
         if asked is not None and (problem := await async_volume_problem(self.hass, response.matched_states, asked)):
             return self._note(f"{NOT_POSSIBLE}: {problem}")
         value = next((v for k, v in command.slots.items() if k not in ("name", "domain", "area")), None)
         target = command.target.label if isinstance(command.target, RoomGroup) else command.target.name
+        if before is not None:  # the user said an amount: with the level reached the reply can name it
+            return self._note(f"{DONE}: {command.action} {target} now {value:g}, was {before:g}")
         return self._note(f"{DONE}: {command.action} {target}" + (f" {value}" if value else ""))
+
+    def _at_new_level(self, command: decided.Command) -> tuple[decided.Command, float]:
+        """The command with the level its amount leads to, and the device's level now; HandOff when that is unknown."""
+        slot = next(slot for slot in _LEVEL_FLOORS if slot in command.slots)
+        current = None if isinstance(command.target, RoomGroup) else \
+            current_level(self.hass, command.target.entity_id, slot)
+        if current is None:
+            raise HandOff(f"{command.action} by an amount: {describe(command.target)} reports no level now")
+        level = current + command.step * command.slots[slot]
+        if (floor := _LEVEL_FLOORS[slot]) is not None:
+            if level < current <= 0:  # a light that is off: its floor would switch it on
+                raise HandOff(f"{command.action} by an amount: {describe(command.target)} is at its lowest")
+            level, current = max(floor, min(100, round(level))), round(current)
+        return replace(command, slots={**command.slots, slot: level}, step=0), current
 
     async def _list(self, request: decided.ListRequest) -> intent.IntentResponse:
         """Change or read a list."""
@@ -234,6 +259,20 @@ class HomeActions:
             raise HandOff(f"{CALENDAR}.get_events: {err}")
         monitor.action_returned(step, {calendar: {"events": events} for calendar, events in read.events.items()})
         return [event for events in read.events.values() for event in events]
+
+    async def _timer(self, request: decided.TimerRequest) -> intent.IntentResponse:
+        """Start the timer as the text model's tool does (agent/schedule.py): it rings where the request came from."""
+        args = {"in_seconds": request.seconds}
+        # No HA action: shown in the trace under the integration's domain and the tool's name.
+        step = monitor.service_opened(DOMAIN, TIMER_TOOL, args)
+        timer, started = await async_start_timer(
+            self.schedule, args, self.user_input.as_llm_context(AGENT_PLATFORM)
+        )
+        monitor.action_returned(step, {"id": timer.id, "started": started})
+        self.timings.mark(f"timer:{request.seconds}")
+        if not started:
+            return self._note(f"The same timer was started a moment ago and runs: it rings in {time_left(timer)}")
+        return self._note(f"{DONE}: timer started, it rings in {time_left(timer)}")
 
     async def _past(self, request: decided.PastRequest) -> intent.IntentResponse:
         """A sensor's value over the earlier day the text names, from HA's long-term statistics (past.py).

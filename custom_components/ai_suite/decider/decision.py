@@ -61,6 +61,14 @@ def with_rules(state: str, rules: str | None) -> str:
     return state.replace(STATE_HEAD, f"{STATE_HEAD} Household rules: {' '.join(rules.split())}", 1)
 
 
+def with_device(state: str, name: str) -> str:
+    """The state with the device the previous turn was about after its head.
+
+    Only for a request that names nothing: told one, the decider is less sure of a device a request names.
+    """
+    return state.replace(STATE_HEAD, f'{STATE_HEAD} The previous turn was about the device "{name}".', 1)
+
+
 def previous_turn(text: str, answer: str) -> str:
     """The previous exchange, as the state of a follow-up's questions."""
     return f'the user said "{text}", the assistant answered "{answer.strip()}"'

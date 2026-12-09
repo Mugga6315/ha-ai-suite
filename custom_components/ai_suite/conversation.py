@@ -7,12 +7,13 @@ import asyncio
 from dataclasses import dataclass, replace
 from functools import partial
 import logging
+import time
 from typing import Literal
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import CONF_MODEL, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import intent
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -20,12 +21,14 @@ from homeassistant.helpers.chat_session import async_get_chat_session
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import AiSuiteConfigEntry
+from .agent.schedule import TIMER as TIMER_ENTRY
 from .agent.settings import LoopSettings
-from .agent.turn import HandOffNote, async_answer_turn
+from .agent.turn import HandOffNote, async_answer_turn, tool_sources
 from .brain.llm_api import BrainAPI
 from .const import CONF_DECIDER_URL, DOMAIN, SUBENTRY_CONVERSATION
 from .decider import command as decided, form
 from .decider.api import (
+    DONE,
     HAND_OFF_NOTE,
     DecisionClient,
     DecisionError,
@@ -33,8 +36,10 @@ from .decider.api import (
     LLMError,
 )
 from .decider.decision import Candidate, previous_turn, state_text
+from .decider.follow_up import FOLLOW_UP_SECONDS, FOLLOWED, continues_previous
 from .decider.household import PENDING, Household, follow
 from .decider.settings import DeciderSettings
+from .decider.timer import TIMER
 from .decider.turn import HandOff, Timings
 from .entity import subentry_device
 from .home import area_aliases, exposed_candidates, satellite_area
@@ -57,6 +62,16 @@ async def async_setup_entry(
     """One conversation agent per conversation subentry."""
     for subentry in entry.get_subentries_of_type(SUBENTRY_CONVERSATION):
         async_add_entities([ConversationAgentEntity(entry, subentry)], config_subentry_id=subentry.subentry_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _Previous:
+    """A conversation's previous turn, for a request that continues it."""
+
+    request: str
+    exchange: str  # decision.previous_turn
+    device: str | None  # the entity id of the one device it was about; None for none or several
+    at: float  # time.monotonic()
 
 
 @dataclass(slots=True)
@@ -98,7 +113,7 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         self._attr_unique_id = subentry.subentry_id
         self._agent_id = subentry.subentry_id
         self._attr_device_info = subentry_device(subentry)
-        self._previous: dict[str, str] = {}  # conversation_id -> previous_turn(...)
+        self._previous: dict[str, _Previous] = {}  # by conversation id
         self._monitor_settings = settings_text(self._decider, self._loop, entry.data)  # the trace monitor's blob
 
     @property
@@ -123,6 +138,7 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         household = await self._household_rules()
         # The language question runs beside the form's first questions: nothing before the results needs it.
         language = asyncio.create_task(self._reply_language(user_input))
+        device = None  # a turn the text model answered may have used several: only code knows of exactly one
         try:
             response = await self._decide(user_input, timings, language, household)
         except HandOff as reason:
@@ -135,6 +151,7 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         else:
             code = await language
             timings.mark("decided")
+            device = _one_device(response)
             await self._word_answer(user_input.text, response, code, household)
             timings.mark("answer")
             result = self._record(user_input, response)
@@ -143,7 +160,7 @@ class ConversationAgentEntity(conversation.ConversationEntity):
             _LOGGER.info("%s decided %s: %r", self.entity_id, timings, user_input.text)
         finally:
             language.cancel()  # still running only when the turn failed otherwise
-        self._remember(result, user_input.text)
+        self._remember(result, user_input.text, device)
         return result
 
     async def _reply_language(self, user_input: conversation.ConversationInput) -> str | None:
@@ -175,11 +192,14 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         except LLMError as err:
             _LOGGER.warning("%s answer LLM failed, speaking the result sentence: %s", self.entity_id, err)
 
-    def _remember(self, result: conversation.ConversationResult, text: str) -> None:
+    def _remember(self, result: conversation.ConversationResult, text: str, device: str | None) -> None:
+        """Keep the turn for the conversation's next one; `device`: the one device the decision path used."""
         if not result.conversation_id:
             return
         self._previous.pop(result.conversation_id, None)  # re-insert = newest
-        self._previous[result.conversation_id] = previous_turn(text, result.response.speech["plain"]["speech"])
+        self._previous[result.conversation_id] = _Previous(
+            text, previous_turn(text, result.response.speech["plain"]["speech"]), device, time.monotonic()
+        )
         while len(self._previous) > MAX_REMEMBERED_CONVERSATIONS:
             del self._previous[next(iter(self._previous))]
 
@@ -224,11 +244,53 @@ class ConversationAgentEntity(conversation.ConversationEntity):
             filled = follow(rule, user_input.text, await language, filled)
         return await self._run_form(turn, filled, _in_language(user_input, await language))
 
-    async def _form(self, turn: _Turn, user_input: conversation.ConversationInput) -> form.Form:
-        return await form.decider_form(
+    async def _form(
+        self, turn: _Turn, user_input: conversation.ConversationInput, *, alone: bool = True
+    ) -> form.Form:
+        """The decider's form for the request; `alone`: it is the whole message, not one part of several."""
+        last_device = self._last_device(turn, user_input) if alone else None
+        filled = await form.decider_form(
             self._decision_client(), self._state(user_input), user_input.text, turn.devices, turn.areas,
-            self._decider.threshold, turn.language, turn.household.text or None,
+            self._decider.threshold, turn.language, turn.household.text or None, last_device,
         )
+        if filled.action == TIMER and not self._text_model_has_schedule:
+            # Whoever takes the hand-offs could neither list nor cancel a timer started here.
+            raise HandOff("timer: the agent that takes the hand-offs has no tools for it")
+        if filled.action == TIMER and self._a_timer_runs:
+            # The request may change that timer or answer a question about it: the text model sees the timers.
+            raise HandOff("timer: one runs, the request may mean it")
+        return filled
+
+    @property
+    def _text_model_has_schedule(self) -> bool:
+        """Whether hand-offs go to the agent's own loop with tools: it then has the schedule's (agent/tools.py)."""
+        if self._decider.fallback_agent is not None or self._loop is None:
+            return False
+        return bool(tool_sources(self.hass, self._loop))
+
+    def _last_device(self, turn: _Turn, user_input: conversation.ConversationInput) -> str | None:
+        """The form's label of the previous turn's device, when the request only continues that turn; else None.
+
+        Raises HandOff when that turn fell under a household rule by its words, which the follow-up does not repeat.
+        """
+        previous = self._previous.get(user_input.conversation_id or "")
+        if previous is None or previous.device is None or time.monotonic() - previous.at > FOLLOW_UP_SECONDS:
+            return None
+        if not continues_previous(user_input.text):
+            return None
+        if (rule := turn.household.triggered(previous.request)) is not None:
+            raise HandOff(f"a household rule covers the turn it continues: {rule.text}")
+        return next((label for label, device in turn.devices.items()
+                     if device.entity_id == previous.device and device.domain in FOLLOWED), None)
+
+    def _exchange_before(self, user_input: conversation.ConversationInput) -> str | None:
+        """The conversation's previous exchange (decision.previous_turn); None on its first turn."""
+        previous = self._previous.get(user_input.conversation_id or "")
+        return previous.exchange if previous else None
+
+    @property
+    def _a_timer_runs(self) -> bool:
+        return any(entry.kind == TIMER_ENTRY for entry in self._entry.runtime_data.schedule.pending())
 
     async def _run_parts(self, turn: _Turn) -> intent.IntentResponse:
         """Decide a message with several requests part by part.
@@ -245,19 +307,26 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         if len(parts) < 2:
             raise HandOff("several requests: the split found one")
         here = satellite_area(self.hass, user_input.device_id)
-        previous = self._previous.get(user_input.conversation_id or "")
+        previous = self._exchange_before(user_input)
         language = await turn.language
         decided_parts = []
         followed_a_rule = False
         for part in parts:
             part_input = replace(user_input, text=part)
-            filled = await self._form(turn, part_input)
+            filled = await self._form(turn, part_input, alone=False)
             if filled.several_requests:
                 raise HandOff(f"several requests: {part!r} is several again")
+            if filled.action == TIMER:
+                # Beside a timer, another part may be meant for when it rings: only the whole message tells.
+                raise HandOff(f"several requests: {part!r} starts a timer")
             if (rule := turn.household.triggered(part)) is not None:
                 filled, followed_a_rule = follow(rule, part, language, filled), True
             filled = self._with_household_rules(turn, filled, part, language)  # before any part acts
-            decided_parts.append((part_input, filled, decided.command(filled, turn.devices, part, here, previous)))
+            command = decided.command(filled, turn.devices, part, here, previous)
+            if isinstance(command, decided.Command) and command.step:
+                # Whether the device reports a level shows only when the part runs, after the parts before it.
+                raise HandOff(f"several requests: {part!r} changes a level by an amount")
+            decided_parts.append((part_input, filled, command))
         if not followed_a_rule and (rule := turn.household.triggered(user_input.text)) is not None:
             raise HandOff(f"a household rule covers the message, none of its parts: {rule.text}")
         if decided.parts_overlap([command for _, _, command in decided_parts]):
@@ -279,10 +348,25 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         filled = self._with_household_rules(turn, filled, user_input.text, language)
         command = decided.command(
             filled, turn.devices, user_input.text, satellite_area(self.hass, user_input.device_id),
-            self._previous.get(user_input.conversation_id or ""),
+            self._exchange_before(user_input),
         )
         ask = partial(self._ask_sure, self._state(user_input))
-        return await HomeActions(self.hass, user_input, turn.timings, turn.entities, ask).async_run(command)
+        response = await HomeActions(
+            self.hass, user_input, turn.timings, turn.entities, self._entry.runtime_data.schedule, ask
+        ).async_run(command)
+        if (state := self._device_state(command, response)) is not None:
+            response.async_set_states([state])  # read back as the turn's device (_one_device)
+        return response
+
+    def _device_state(self, command: decided.Result, response: intent.IntentResponse) -> State | None:
+        """The state of the one device the turn read or changed; None for a group, another result or a failure."""
+        if isinstance(command, decided.Command):
+            if not response.speech["plain"]["speech"].startswith(DONE):
+                return None
+        elif not isinstance(command, decided.Reading):
+            return None
+        target = command.target
+        return self.hass.states.get(target.entity_id) if isinstance(target, Candidate) else None
 
     def _with_household_rules(self, turn: _Turn, filled: form.Form, text: str, language: str | None) -> form.Form:
         """The form under the household rule about this kind of request.
@@ -337,7 +421,7 @@ class ConversationAgentEntity(conversation.ConversationEntity):
         )
 
     def _state(self, user_input: conversation.ConversationInput) -> str:
-        return state_text(user_input.text, self._previous.get(user_input.conversation_id or ""))
+        return state_text(user_input.text, self._exchange_before(user_input))
 
     async def _household_rules(self) -> Household:
         """The household's rules as Second Brain compiles them for a decider (async_get_compiled_rules).
@@ -361,6 +445,12 @@ class ConversationAgentEntity(conversation.ConversationEntity):
     def _llm(self) -> LLMClient:
         model = self._decider.answer_model or self._text_model or ""
         return LLMClient(async_get_clientsession(self.hass), LLMServer.from_entry_data(self._entry.data), model)
+
+
+def _one_device(response: intent.IntentResponse) -> str | None:
+    """The entity id of the one device a decided turn read or changed (_run_form); None for none or several."""
+    states = response.matched_states
+    return states[0].entity_id if len(states) == 1 else None
 
 
 def _in_language(

@@ -4,6 +4,7 @@ from .words import (
     Calendar,
     Days,
     Language,
+    Levels,
     Lights,
     Lists,
     Locks,
@@ -14,6 +15,7 @@ from .words import (
     Requests,
     Rooms,
     Time,
+    Timers,
 )
 
 LANGUAGE = Language(
@@ -77,11 +79,19 @@ LANGUAGE = Language(
         follow_up_opener=r"gut\b",
         follow_up_and=r"und\b",
         there=r"\bdort\b",
+        why=r"\b(?:warum|wieso|weshalb|weswegen)\b",
     ),
     requests=Requests(
         half=r"\b(?:halbe?[nr]?|hälfte)\b",
         stop=r"\b(?:stopp?e?n?|anhalten)\b",
         negation=r"\b(?:nicht|nie|niemals|kein\w*)\b",
+        follow_up=frozenset({
+            "an", "aus", "ein", "auf", "zu", "hoch", "runter", "rauf", "wieder", "doch", "und", "noch", "bitte", "mal",
+            "es", "ihn", "sie", "das", "den", "die", "etwas", "bisschen", "wenig", "viel", "ganz", "stell", "stelle",
+            "mach", "mache", "schalte", "schalt", "dreh", "drehe", "um", "lauter", "leiser", "heller", "dunkler",
+            "wärmer", "waermer", "kälter", "kaelter", "kühler", "kuehler", "höher", "hoeher", "niedriger", "mehr",
+            "weniger", "weiter", "prozent", "grad", "stopp", "stop", "pause",
+        }),
     ),
     rooms=Rooms(
         words=(
@@ -137,6 +147,30 @@ LANGUAGE = Language(
         tens={"zwanzig": 20, "dreißig": 30, "dreissig": 30, "vierzig": 40, "fünfzig": 50, "sechzig": 60,
               "siebzig": 70, "achtzig": 80, "neunzig": 90, "hundert": 100},
         compound=r"\b(?P<unit>{units})und(?P<tens>{tens})\b",
+    ),
+    levels=Levels(
+        higher=r"heller|lauter|wärmer|waermer|höher|hoeher",
+        lower=r"dunkler|leiser|kälter|kaelter|kühler|kuehler|niedriger",
+        up=r"hoch|rauf|erhöhen?|erhoehen?",
+        down=r"runter|herunter|senken?|reduzieren?|verringere|verringern|dimmen?|dimm",
+        more=r"mehr|weniger|weiter|weiteren?|noch|nochmal|zusätzlich|zusaetzlich",
+        at=r"auf",
+        by=r"um",
+    ),
+    timers=Timers(
+        word=r"timer|eieruhr",
+        filler=frozenset({
+            "stell", "stelle", "stellen", "starte", "starten", "mach", "mache", "machen", "setz", "setze", "setzen",
+            "kannst", "du", "mir", "uns", "bitte", "mal", "ein", "eine", "einen", "nen", "den", "der", "die",
+            "auf", "für", "fuer", "von", "mit", "in", "über", "ueber",
+        }),
+        seconds=r"sekunden?|sek|s",
+        minutes=r"minuten?|min",
+        hours=r"stunden?|std|h",
+        one=r"eine[rn]?|ein",
+        half=r"(?:eine[rn]? )?halben?",
+        one_and_a_half=r"anderthalb|eineinhalb|eine[rn]? und eine[rn]? halben?",
+        joins=r"und",
     ),
     replies=Replies(
         speech={

@@ -4,6 +4,7 @@ from .words import (
     Calendar,
     Days,
     Language,
+    Levels,
     Lights,
     Lists,
     Locks,
@@ -14,6 +15,7 @@ from .words import (
     Requests,
     Rooms,
     Time,
+    Timers,
 )
 
 LANGUAGE = Language(
@@ -73,11 +75,18 @@ LANGUAGE = Language(
         follow_up_opener=r"ok(?:ay)?\b",
         follow_up_and=r"(?:and|what about)\b",
         there=r"\bthere\b",
+        why=r"\bwhy\b|\bhow come\b",
     ),
     requests=Requests(
         half=r"\bhalf\b",
         stop=r"\bstop\b",
         negation=r"\b(?:not|never|no|none)\b|n't\b",
+        follow_up=frozenset({
+            "on", "off", "back", "again", "and", "please", "it", "that", "a", "bit", "little", "much", "more", "less",
+            "turn", "switch", "make", "set", "put", "to", "by", "up", "down", "louder", "quieter", "brighter",
+            "darker", "dimmer", "warmer", "cooler", "colder", "higher", "lower", "percent", "degree", "degrees", "stop",
+            "pause", "open", "close",
+        }),
     ),
     rooms=Rooms(
         words=(
@@ -129,6 +138,29 @@ LANGUAGE = Language(
         tens={"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
               "ninety": 90, "hundred": 100},
         compound=r"\b(?P<tens>{tens})[- ](?P<unit>{units})\b",
+    ),
+    levels=Levels(
+        higher=r"brighter|louder|warmer|higher",
+        lower=r"dimmer|darker|quieter|softer|colder|cooler|lower",
+        up=r"up|increase|raise",
+        down=r"down|decrease|reduce|dim",
+        more=r"more|less|further|another|again|extra|additional",
+        at=r"to",
+        by=r"by",
+    ),
+    timers=Timers(
+        word=r"timer",
+        filler=frozenset({
+            "set", "start", "make", "give", "can", "could", "you", "me", "us", "please", "a", "an", "the",
+            "for", "of", "with", "to", "in",
+        }),
+        seconds=r"seconds?|secs?|s",
+        minutes=r"minutes?|mins?",
+        hours=r"hours?|hrs?|h",
+        one=r"one|an?",
+        half=r"half an?|half",
+        one_and_a_half=r"one and a half",
+        joins=r"and",
     ),
     replies=Replies(
         speech={

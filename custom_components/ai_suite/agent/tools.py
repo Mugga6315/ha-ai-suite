@@ -37,12 +37,14 @@ REPLACES = {
     # Every entry with its weekday; HA's gives ISO dates only, and a model that uses it alone names weekdays wrong.
     "get_calendar_events": {"calendar__get_events"},
 }
-# With the schedule, its timers replace HA's, which exist only on satellites that can ring and show nowhere else (no
-# entity, no event). So the agent gets none of HA's timer tools, nor the line HA's prompts add on a device without them.
+# With the schedule, its timers and commands for later replace HA's. So the agent gets none of HA's timer tools, nor
+# HA's schedule_command (it shares our tool's name), nor the line HA's prompts add on a device without timers.
 HA_TIMER_TOOLS = frozenset({
     intent.INTENT_START_TIMER, intent.INTENT_CANCEL_TIMER, intent.INTENT_CANCEL_ALL_TIMERS, intent.INTENT_TIMER_STATUS,
     intent.INTENT_INCREASE_TIMER, intent.INTENT_DECREASE_TIMER, intent.INTENT_PAUSE_TIMER, intent.INTENT_UNPAUSE_TIMER,
+    "schedule_command",  # HA's intent__schedule_command; a name in an internal module, so not imported
 })
+# HA may go on in the same line ("It can still run a command later with ..."), so the line goes by its start.
 NO_TIMERS_LINE = "This device is not able to start timers."
 
 
@@ -72,7 +74,7 @@ class AgentAPI(llm.API):
         if self._schedule is not None:
             visible = [tool for tool in visible if plain_name(tool.tool.name) not in HA_TIMER_TOOLS]
             tools = [*visible, *self._schedule.tools(visible)]
-            prompt = "\n".join(line for line in prompt.split("\n") if line.strip() != NO_TIMERS_LINE)
+            prompt = "\n".join(line for line in prompt.split("\n") if not line.strip().startswith(NO_TIMERS_LINE))
         return llm.APIInstance(
             api=self,
             api_prompt="\n".join(part for part in (prompt, _date_line(tools)) if part),

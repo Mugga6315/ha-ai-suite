@@ -9,6 +9,7 @@ from .calendar import CALENDAR
 from .changes import CHANGED, can_make
 from .decision import Candidate, RoomGroup, Target, lights_in, only_of_its_kind
 from .domains import READABLE, TEMPERATURE
+from .follow_up import continues_previous
 from .forecast import FORECAST
 from .form import (
     ACTIONS,
@@ -42,6 +43,7 @@ from .naming import (
     names_a_light_kind,
 )
 from .past import DAY, NO_STATISTIC, PAST
+from .timer import TIMER, timer_seconds
 from .turn import HandOff, target_slots
 
 # A question naming one of these quantities is answered only from a device that measures it: asked for the
@@ -78,6 +80,8 @@ _NOW = pattern(lambda language: language.reads.now)
 # A question for the time something happened: statistics hold values, not times.
 _WHEN = pattern(lambda language: f"{language.time.when}|{language.time.time_question}")
 _PAST = pattern(lambda language: f"{language.time.when}|{language.time.past}")
+# A question for a reason: a device's state or its past does not answer it, what the home lacks still does.
+_WHY = pattern(lambda language: language.reads.why)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +92,7 @@ class Command:
     intent: str
     target: Target
     slots: dict[str, Any]
+    step: int = 0  # levels.UP or DOWN: the value slot holds an amount to change the device's level by
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +122,13 @@ class ForecastRequest:
 @dataclass(frozen=True, slots=True)
 class CalendarRequest:
     """A question about the calendar (calendar.py)."""
+
+
+@dataclass(frozen=True, slots=True)
+class TimerRequest:
+    """A timer to start (timer.py): it rings when its seconds are over."""
+
+    seconds: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,8 +166,8 @@ class Playing:
 
 
 Result = (
-    Command | Reading | Playing | Missing | Chat | ListRequest | ForecastRequest | CalendarRequest | PastRequest
-    | ChangeRequest
+    Command | Reading | Playing | Missing | Chat | ListRequest | ForecastRequest | CalendarRequest | TimerRequest
+    | PastRequest | ChangeRequest
 )
 
 
@@ -167,7 +179,16 @@ def command(
     `here`: the area of the voice satellite the request came from, if any; `previous`: the conversation's previous
     exchange (decision.previous_turn), None on its first turn.
     """
-    if (request := _request_without_device(form)) is not None:
+    result = _checked(form, devices, text, here, previous)
+    if isinstance(result, Reading | PastRequest | ChangeRequest) and _WHY.search(text):
+        raise HandOff("the question asks why: a device's state or its past does not answer it")
+    return result
+
+
+def _checked(
+    form: Form, devices: dict[str, Candidate], text: str, here: str | None, previous: str | None
+) -> Result:
+    if (request := _request_without_device(form, text)) is not None:
         return request
     if form.room == OTHER_ROOM:
         return Missing("the room the user names is not in this home")
@@ -179,6 +200,11 @@ def command(
         return _play_request(form, devices, text, here)
     if form.action == READ and (reading := _quantity_read(form, devices, text, here, previous)) is not None:
         return reading
+    if form.follows:  # the previous turn's device, wherever the user and the others of its kind are
+        followed = devices[form.device]
+        if followed.domain not in ACTIONS[form.action].domains:  # no other device of its room in its place
+            raise HandOff(f"follow-up: {form.action} is not possible on the previous turn's {followed.entity_id}")
+        return _device_command(form, followed, devices, text)
     if (room_lights := _room_lights(form, devices, text, here)) is not None:
         return room_lights
     _one_light_named(form, devices, text)
@@ -195,8 +221,8 @@ def command(
     return _device_command(form, picked, devices, text)
 
 
-def _request_without_device(form: Form) -> Result | None:
-    """The request when it names no device: chat, a list, the forecast, the calendar.
+def _request_without_device(form: Form, text: str) -> Result | None:
+    """The request when it names no device: chat, a list, the forecast, the calendar, a timer.
 
     HandOff for those the decision path leaves to the text model; None for a request about a device.
     """
@@ -212,6 +238,8 @@ def _request_without_device(form: Form) -> Result | None:
         return ForecastRequest()
     if form.action == CALENDAR:
         return CalendarRequest()
+    if form.action == TIMER:
+        return TimerRequest(timer_seconds(text))
     if form.action == NO_ACTION:
         raise HandOff("form: no action")
     return None
@@ -271,7 +299,8 @@ def _device_command(form: Form, picked: Candidate, devices: dict[str, Candidate]
     target = _light_if_asked(_in_room(capable, form.room, devices, text), text)
     if not form.action_from_rule:
         _lock_as_said(form.action, target, text)
-    return Command(form.action, _intent(form.action, target), target, _slots(action, target, form.value))
+    _switch_as_named(target, text)
+    return Command(form.action, _intent(form.action, target), target, _slots(action, target, form.value), form.step)
 
 
 def parts_overlap(results: list[object]) -> bool:
@@ -318,6 +347,13 @@ def _statistic_asked(form: Form, text: str) -> str:
     raise HandOff("past: no value asked that statistics hold")
 
 
+def _switch_as_named(target: Candidate, text: str) -> None:
+    """HandOff when a request that names nothing would switch a switch."""
+    # A switch may open a door; only a request that names it may switch it.
+    if target.domain == "switch" and continues_previous(text):
+        raise HandOff(f"{target.entity_id}: a switch the request does not name")
+
+
 def _lock_as_said(action: str, target: Candidate, text: str) -> None:
     """HandOff unless an action on a lock is the one the text's lock words say (locks.py)."""
     # A decider may lock the door for an unlock command; a lock shuts some people out, so the words decide.
@@ -355,6 +391,8 @@ def _room_command(form: Form) -> Command:
     """Every light in the form's room: HA's intent with area and domain."""
     if form.action not in ROOM_ACTIONS or form.room in (NO_ROOM, OTHER_ROOM):
         raise HandOff(f"{form.action} on a whole room")
+    if form.step:
+        raise HandOff(f"{form.action} by an amount on a whole room: each light has its own level")
     group = RoomGroup("light", form.room)
     action = ACTIONS[form.action]
     return Command(form.action, action.intent, group, _slots(action, group, form.value))

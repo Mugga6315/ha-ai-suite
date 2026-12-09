@@ -323,15 +323,24 @@ async def schedule_command(hass: HomeAssistant, scheduling: Scheduling, args: To
 
 async def start_timer(_hass: HomeAssistant, scheduling: Scheduling, args: ToolArgs, context: llm.LLMContext) -> str:
     """Start a timer that rings where it was set."""
+    timer, started = await async_start_timer(scheduling.schedule, args, context)
+    said = "Timer started" if started else "Already running"
+    return f"{said}: rings {_when(timer)} ({time_left(timer)} left), id {timer.id}."
+
+
+async def async_start_timer(
+    schedule: Schedule, args: ToolArgs, context: llm.LLMContext
+) -> tuple[ScheduledEntry, bool]:
+    """The timer the tool's arguments ask for, and whether it was started now: a repeat gets the one that runs."""
     timer = ScheduledEntry(
         id=uuid.uuid4().hex[:6], kind=TIMER, created=dt_util.utcnow(), run_at=_run_at(args), asked=_asked(args),
         name=(args.get("name") or "").strip(), arguments={}, language=context.language, device_id=context.device_id,
         user_id=_user_id(context),
     )
-    if (same := scheduling.schedule.scheduled_like(timer)) is not None:
-        return f"Already running: rings {_when(same)} ({_left(same)} left), id {same.id}."
-    await scheduling.schedule.async_add(timer)
-    return f"Timer started: rings {_when(timer)} ({_left(timer)} left), id {timer.id}."
+    if (same := schedule.scheduled_like(timer)) is not None:
+        return same, False
+    await schedule.async_add(timer)
+    return timer, True
 
 
 async def list_timers_and_commands(
@@ -375,8 +384,8 @@ def _described(entry: ScheduledEntry) -> str:
 def _listed(command: ScheduledEntry) -> str:
     if command.kind == TIMER:
         named = f" '{command.name}'" if command.name else ""
-        return f"id {command.id}: timer{named}, rings {_when(command)} ({_left(command)} left)"
-    return f"id {command.id}: {_when(command)} ({_left(command)} left), {command.tool} {_arguments(command)}"
+        return f"id {command.id}: timer{named}, rings {_when(command)} ({time_left(command)} left)"
+    return f"id {command.id}: {_when(command)} ({time_left(command)} left), {command.tool} {_arguments(command)}"
 
 
 def _where(hass: HomeAssistant, entry: ScheduledEntry, asking_device: str | None) -> str:
@@ -389,7 +398,7 @@ def _where(hass: HomeAssistant, entry: ScheduledEntry, asking_device: str | None
     return f"set in {area}" if area else "set on another device"
 
 
-def _left(command: ScheduledEntry) -> str:
+def time_left(command: ScheduledEntry) -> str:
     """The time until the entry runs: "1 h 5 min 3 s", "45 s"."""
     seconds = max(0, round((command.run_at - dt_util.utcnow()).total_seconds()))
     hours, rest = divmod(seconds, 3600)

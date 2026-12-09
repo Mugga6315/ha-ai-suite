@@ -41,11 +41,20 @@ The decision model handles:
   temperature, covers and their position, locks;
 - media: play a song, artist, album, playlist or radio station (through Music Assistant), pause, resume, skip,
   volume, mute;
+- a brightness, temperature, position or volume changed by an amount ("20 percent brighter", "2 degrees warmer",
+  "down by 10 percent"), from the level the device is at; a number that may be the level or the amount ("the
+  blinds 50 percent down") goes to the text model;
+- a short request that names nothing ("and off again", "louder", "to 40 percent"), for the one device the turn
+  before was about, within five minutes, and only for a light, fan, thermostat, speaker or TV (a plug that carries a
+  lamp or fan is followed once it is shown as a light or fan in Home Assistant);
 - shopping and to-do lists: add, tick off, remove, read;
 - the current state or value of a device or sensor;
 - the weather of a coming day or days, what is in the calendar on a day, what comes next or came last, or when an
   appointment is or was;
 - a sensor's highest, lowest, average or total value on an earlier day, and when a device last changed;
+- starting a timer without a name ("set a timer for 5 minutes"), when the agent's own text model has tools and no
+  fallback agent is set; a named timer, a clock time, a timer among several requests, a timer asked while another
+  runs, and cancelling, changing or asking about a timer go to the text model;
 - thanks and greetings; a request to remember something goes to the text model, which files it.
 
 Requests with several commands ("turn off the lights and close the blinds") are split and carried out part by part.
@@ -53,7 +62,7 @@ A play or a volume change counts as done only when the player shows it.
 
 ## Requirements
 
-- Home Assistant 2026.11.0 or newer.
+- Home Assistant 2026.12.1 or newer.
 - A **decision server** with the `/v1/systemone` decision API, for example llama.cpp's `llama-server` with a
   decision model.
 - An **OpenAI-compatible LLM server** for the text models, for example vLLM or llama.cpp's `llama-server`.
@@ -148,7 +157,8 @@ A reply without any text is asked for once more; empty again, the request fails 
 
 ## Timers and commands for later
 
-AI Suite's text model starts timers and schedules commands, asked at a voice satellite or in a chat:
+AI Suite's text model starts timers and schedules commands, asked at a voice satellite or in a chat (a timer without a
+name the decision model starts itself, as the same kind of timer):
 
 - **Timers:** "Set a timer for 5 minutes", "a pasta timer for 8 minutes", "how long is left on the timer?", "cancel
   the timer". When a timer ends, it is announced on the satellite it was set on. Set in a chat, or on a satellite that
@@ -314,6 +324,11 @@ missing or over the limits (for example more than three new rules).
 
 - **AI Suite keeps retrying its setup:** the LLM server does not answer. Home Assistant retries until it is back. A
   decision server that is down does not stop the setup; every request then goes to the text model.
+- **Repair issue "An area holds none of the devices named after it":** an area holds no device the decision model can
+  use, while devices that carry its name are in another area or in none. A request that names the area then finds no
+  device in it. If the area is the same room as the one that holds the devices, move them into it, or delete it and add
+  its name as an alias of that area; if it is a room of its own, ignore the issue. Raised only while an agent uses the
+  decision model.
 - **System health** (Settings > System > Repairs > ⋮ > System information): shows the tool sets and features, whether
   the LLM server answers, whether the store's folder is there, and whether the Emby server answers.
 - **Debug logs:** the entry's ⋮ menu > **Enable debug logging**, or in `configuration.yaml`:

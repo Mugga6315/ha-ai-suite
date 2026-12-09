@@ -5,17 +5,20 @@ with decision agents: the request and device names their forms produce.
 """
 import hashlib
 import json
+import re
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 
-from ..decider.decision import NO_AREA_LABEL
+from ..decider.decision import NO_AREA_LABEL, spelled_out
 from ..decider.domains import DOMAINS as DECIDER_DOMAINS
-from ..decider.form import ACTIONS as DECIDER_ACTIONS
+from ..decider.form import ACTIONS as DECIDER_ACTIONS, value_in
 from ..decider.household import trigger_fires
+from ..decider.levels import stated_level, step_of
 from ..decider.media import MEDIA_TYPES as DECIDER_MEDIA_TYPES
+from ..decider.turn import HandOff
 from ..home import area_name, exposed_states
-from ..languages import LANGUAGE_NAMES
+from ..languages import LANGUAGE_NAMES, ascii_spelling, pattern
 from ..llm_client import ChatClient, LLMError
 
 COMPILE_TIMEOUT_SECONDS = 60
@@ -32,6 +35,7 @@ REQUEST_KINDS = {
     "changed": "when a device last changed (a door last opened, a light last switched on)",
     "remember": "remember something the user tells",
     "chat": "only thanks, a greeting or a goodbye",
+    "timer": "start a timer that rings when its time is over",
 } | {name: action.description for name, action in DECIDER_ACTIONS.items()}
 DEVICE_KINDS = (*DECIDER_DOMAINS, "any")
 KINDS = ("answer", "name", "request", "text_model")
@@ -101,7 +105,11 @@ SCHEMA = {
 
 # Version of this module's checks (`checked`, `_shape_problem` and helpers): raise it with a change there, as nothing
 # else in COMPILER_VERSION would change and rules a looser check kept would load unchecked.
-CHECKS = 2
+CHECKS = 3
+_WORD = re.compile(r"\w+")
+_STEM = 4  # letters two forms of one word share at their start (a plural, a case ending)
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+_HALF = pattern(lambda language: language.requests.half)
 # Stored with the compiled rules: a change to the contract, the prompt, the schema or the checks changes it, and rules
 # compiled under another version are compiled again.
 COMPILER_VERSION = hashlib.sha256(
@@ -179,7 +187,13 @@ def checked(compiled: dict) -> dict:
     """
     holds_a_limit = bool((compiled.get("effect") or {}).get("limit"))
     compiled = {**compiled, "effect": _normalized(compiled.get("effect"))}
-    problem = _effect_problem(compiled) or _trigger_problem(compiled)
+    if compiled["kind"] == "request":
+        compiled = _with_own_triggers(compiled)
+    problem = _effect_problem(compiled)
+    if problem is None and (compiled["effect"] or {}).get("limit"):
+        compiled, problem = _limit_checked(compiled)
+    elif problem is None:
+        problem = _trigger_problem(compiled)
     if problem:
         if compiled.get("triggers") and not holds_a_limit:
             compiled = {**compiled, "scopes": []}
@@ -187,6 +201,70 @@ def checked(compiled: dict) -> dict:
     if compiled.get("triggers"):
         return {**compiled, "scopes": []}
     return compiled
+
+
+def _with_own_triggers(compiled: dict) -> dict:
+    """The record without triggers when none of them is made of the rule's own words: the model made them up.
+
+    A request rule that then names no requests at all is the text model's, which reads every rule.
+    """
+    triggers = compiled.get("triggers") or []
+    words = _WORD.findall(ascii_spelling(compiled.get("text", "").casefold()))
+    if not triggers or any(all(_in_words(part, words) for part in _WORD.findall(ascii_spelling(trigger.casefold())))
+                           for trigger in triggers):
+        return compiled
+    kept = {**compiled, "triggers": [], "check": f"triggers {triggers} are no words of the rule"}
+    return kept if compiled.get("scopes") else {**kept, "kind": "text_model", "effect": None}
+
+
+def _in_words(part: str, words: list[str]) -> bool:
+    """Whether the rule has the word: inside one of its words, or with the same start (another ending)."""
+    if len(part) < _STEM:  # a short word is inside too many others
+        return part in words
+    return any(part in word or (len(word) >= _STEM and word[:_STEM] == part[:_STEM]) for word in words)
+
+
+def _limit_checked(compiled: dict) -> tuple[dict, str | None]:
+    """The record of a limit as its own examples show it to hold, and what is wrong with it if they show neither.
+
+    For every request of its kind (its scopes; the triggers go, they would also fire within the limit), or only
+    for requests with its words (its triggers: a limit for one room). The wider reading first: a limit applied
+    too widely hands a request off, one applied too narrowly lets it through.
+    """
+    limit = compiled["effect"]["limit"]
+    low, high = limit.get("min"), limit.get("max")
+    numbers = _NUMBER.findall(_HALF.sub("50", spelled_out(compiled["text"])))
+    said = {float(number.replace(",", ".")) for number in numbers}
+    if unsaid := [bound for bound in (low, high) if bound is not None and bound not in said]:
+        return compiled, f"a limit of {unsaid[0]} the rule does not say"
+    action = LIMIT_SLOTS[limit["slot"]]
+
+    def within(text: str) -> bool | None:
+        level = _level_in(text, action)
+        return None if level is None else (low is None or level >= low) and (high is None or level <= high)
+
+    examples = compiled.get("examples") or {}
+    changed, unchanged = examples.get("changed") or [], examples.get("unchanged") or []
+    changed_within = [within(text) for text in changed]
+    shown = False in changed_within and True not in changed_within
+    if compiled.get("scopes") and shown and False not in [within(text) for text in unchanged]:
+        return {**compiled, "triggers": []}, None
+    triggers = compiled.get("triggers") or []
+    if (triggers and shown and all(trigger_fires(triggers, text) for text in changed)
+            and not any(trigger_fires(triggers, text) and within(text) is False for text in unchanged)):
+        return {**compiled, "scopes": []}, None
+    return compiled, f"a limit {low}..{high} that the rule's own examples do not show"
+
+
+def _level_in(text: str, action: str) -> float | None:
+    """The level an example request sets; None for none, or for a number that is an amount to change the level by."""
+    try:
+        if step_of(text):
+            return None
+    except HandOff:
+        return None
+    level = value_in(text, action)
+    return level if level is not None else stated_level(text)
 
 
 def _normalized(effect: dict | None) -> dict | None:

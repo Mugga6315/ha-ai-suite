@@ -16,6 +16,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir, llm
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.start import async_at_started
 
 from ..const import DOMAIN
 from .analyzer import TurnAnalyzer
@@ -85,10 +86,13 @@ async def async_setup_brain(hass: HomeAssistant, entry: ConfigEntry) -> Brain | 
     if not _register(hass, entry, api):
         return None
     @callback
-    def _compile_ahead() -> None:
+    def _compile_ahead(_hass: HomeAssistant | None = None) -> None:
         entry.async_create_background_task(hass, api.async_compile_ahead(), "ai_suite_compile_rules")
 
     entry.async_on_unload(store.listen_rules_changed(_compile_ahead))
+    # Rules stored by another compiler version (an update) are compiled again before the first request needs them;
+    # once Home Assistant has started, as the compile reads the home's devices.
+    entry.async_on_unload(async_at_started(hass, _compile_ahead))
     brain = Brain(api, store, consolidator=_setup_consolidator(hass, entry, store))
     brain.learner = _setup_self_improvement(hass, entry, store)
     _check_setup_gaps(hass)

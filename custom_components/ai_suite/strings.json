@@ -477,6 +477,10 @@
     }
   },
   "issues": {
+    "area_without_its_devices": {
+      "title": "An area holds none of the devices named after it",
+      "description": "These areas hold no device the decision model can use, while devices that carry their name are in another area or in none:\n\n{areas}\n\nA request that names such an area finds no device in it. If the area is the same room as the one that holds the devices, move them into it, or delete it and add its name as an alias of that area (Settings > Areas, labels & zones). If it is a room of its own, ignore this issue."
+    },
     "no_agent_selected": {
       "title": "No conversation agent is using Second Brain",
       "description": "Memory is set up, but no conversation agent uses Second Brain, so the assistant has no access to your notes and cannot remember anything.\n\nOpen the agent's settings (Settings > Devices & services > AI Suite, Configure on the agent) and tick **Second Brain** under Tools > LLM APIs."
