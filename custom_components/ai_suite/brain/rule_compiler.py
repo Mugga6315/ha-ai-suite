@@ -105,7 +105,7 @@ SCHEMA = {
 
 # Version of this module's checks (`checked`, `_shape_problem` and helpers): raise it with a change there, as nothing
 # else in COMPILER_VERSION would change and rules a looser check kept would load unchecked.
-CHECKS = 3
+CHECKS = 4
 _WORD = re.compile(r"\w+")
 _STEM = 4  # letters two forms of one word share at their start (a plural, a case ending)
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
@@ -183,24 +183,22 @@ def _effect_shaped(effect: dict) -> bool:
 def checked(compiled: dict) -> dict:
     """The record with its effect checked against the contract and its examples.
 
-    A failing effect becomes null (the decision agent hands off) and "check" says why, for diagnostics.
+    A failing effect becomes null, so the decision agent hands off, and "check" says why, for diagnostics.
     """
-    holds_a_limit = bool((compiled.get("effect") or {}).get("limit"))
     compiled = {**compiled, "effect": _normalized(compiled.get("effect"))}
     if compiled["kind"] == "request":
         compiled = _with_own_triggers(compiled)
+    effect = compiled["effect"] or {}
+    has_limit = bool(effect.get("limit"))
     problem = _effect_problem(compiled)
-    if problem is None and (compiled["effect"] or {}).get("limit"):
+    if problem is None and has_limit:
         compiled, problem = _limit_checked(compiled)
     elif problem is None:
         problem = _trigger_problem(compiled)
-    if problem:
-        if compiled.get("triggers") and not holds_a_limit:
-            compiled = {**compiled, "scopes": []}
-        return {**compiled, "effect": None, "check": problem}
-    if compiled.get("triggers"):
-        return {**compiled, "scopes": []}
-    return compiled
+    if effect and not has_limit and compiled.get("triggers"):
+        # An effect about words: a scope would make it one about every request of a kind.
+        compiled = {**compiled, "scopes": []}
+    return {**compiled, "effect": None, "check": problem} if problem else compiled
 
 
 def _with_own_triggers(compiled: dict) -> dict:

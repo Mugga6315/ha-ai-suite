@@ -3,6 +3,7 @@
 A turn without a reply text is asked once more, without tools; still empty, it raises LLMServerError.
 """
 
+from dataclasses import dataclass
 import logging
 from typing import Any
 
@@ -33,39 +34,43 @@ class LLMServerError(HomeAssistantError):
     """The LLM server failed or answered with something the loop cannot use."""
 
 
-async def async_answer(
-    client: openai.AsyncOpenAI, settings: LoopSettings, chat_log: conversation.ChatLog, agent_id: str,
-    note: request.TurnNote | None,
-) -> None:
-    """Add the model's answer to the chat log.
+@dataclass(frozen=True, slots=True)
+class LoopTurn:
+    """One turn the loop answers: the model it asks and the chat log it writes to."""
 
-    `note`: what every round of the turn tells the model with the request.
-    """
+    client: openai.AsyncOpenAI
+    settings: LoopSettings
+    chat_log: conversation.ChatLog
+    agent_id: str
+    note: request.TurnNote | None  # what every round tells the model with the request
+    from_device: bool  # a voice device or an app asked: it speaks the reply or shows it as it is
+
+
+async def async_answer(turn: LoopTurn) -> None:
+    """Add the model's answer to the chat log."""
+    chat_log = turn.chat_log
     tools = request.tool_specs(chat_log.llm_api)
     for round_number in range(1, MAX_ROUNDS + 1):
-        call = await request.build(settings, chat_log, tools, note)
+        call = await request.build(turn.settings, chat_log, tools, turn.note)
         if round_number == MAX_ROUNDS:
             _make_last_round(call)
         recorder.round_opened(call)
-        await _run_round(client, call, settings, chat_log, agent_id)
+        await _run_round(turn, call)
         if not chat_log.unresponded_tool_results:
             break
     if _empty_reply(chat_log):
-        await _answer_again(client, settings, chat_log, agent_id, tools, note)
+        await _answer_again(turn, tools)
 
 
-async def _answer_again(
-    client: openai.AsyncOpenAI, settings: LoopSettings, chat_log: conversation.ChatLog, agent_id: str,
-    tools: list[dict[str, Any]], note: request.TurnNote | None,
-) -> None:
+async def _answer_again(turn: LoopTurn, tools: list[dict[str, Any]]) -> None:
     """One more round without tools for a reply that held no text; LLMServerError when it is empty again."""
-    _LOGGER.info("%s gave an empty reply, answering once more", agent_id)
+    _LOGGER.info("%s gave an empty reply, answering once more", turn.agent_id)
     recorder.retrying()
-    call = await request.build(settings, chat_log, tools, note)
+    call = await request.build(turn.settings, turn.chat_log, tools, turn.note)
     _ask_again(call)
     recorder.round_opened(call)
-    await _run_round(client, call, settings, chat_log, agent_id)
-    if _empty_reply(chat_log):
+    await _run_round(turn, call)
+    if _empty_reply(turn.chat_log):
         error = LLMServerError(translation_domain=DOMAIN, translation_key="empty_reply")
         recorder.turn_error("llm", error)
         raise error
@@ -88,13 +93,11 @@ def _empty_reply(chat_log: conversation.ChatLog) -> bool:
     return last.role != "assistant" or (not last.tool_calls and not (last.content or "").strip())
 
 
-async def _run_round(
-    client: openai.AsyncOpenAI, call: dict[str, Any], settings: LoopSettings, chat_log: conversation.ChatLog,
-    agent_id: str,
-) -> None:
+async def _run_round(turn: LoopTurn, call: dict[str, Any]) -> None:
     try:
-        stream = await client.chat.completions.create(**call, stream=True)
-        async for content in chat_log.async_add_delta_content_stream(agent_id, deltas(stream, settings.strip_emojis)):
+        stream = await turn.client.chat.completions.create(**call, stream=True)
+        reply = deltas(stream, turn.settings.strip_emojis, turn.from_device)
+        async for content in turn.chat_log.async_add_delta_content_stream(turn.agent_id, reply):
             recorder.round_content(content)
     except openai.OpenAIError as err:
         _LOGGER.exception("The LLM server returned an error")

@@ -27,7 +27,7 @@ class Time:
     """Words that put a question in the past or ask for a time (decider/calendar.py, decider/command.py)."""
 
     past: str  # last, yesterday, earlier, ago
-    past_verbs: str  # the past of be and do
+    past_verbs: str  # verbs in the past tense a question may open with
     when: str
     time_question: str  # what time, how long
     window: str  # a window's word before a count and a time unit (the last 3 days); plain word list
@@ -45,7 +45,7 @@ class Calendar:
     next_up: str  # the entries coming next, none named: what's next, upcoming
     last_up: str  # the most recent entries, none named: my last appointment
     words: frozenset[str]  # words for an entry or the calendar itself, never part of an entry's name
-    several: str  # the plural of an entry word: a question for more than one (my last appointments)
+    several: str  # the plural of an entry word: a question for more than one
     filler: frozenset[str]  # the other words of a question that names nothing: what, is, my, on
 
 
@@ -55,6 +55,7 @@ class Reads:
 
     temperature: str
     humidity: str
+    air_quality: str  # the air as good or bad; no device with air in its name
     battery: str
     degrees: str  # the unit after a number; plain word list
     percent: str  # the unit after a number; plain word list
@@ -75,7 +76,11 @@ class Requests:
     half: str  # a half in a percent slot
     stop: str  # a request to stop
     negation: str
+    question: str  # how a question about something opens, no request put as one ("can you")
+    colours: dict[str, str]  # the words for a colour to Home Assistant's names (CSS)
+    more_than_a_switch: str  # what on and off cannot do, `colours` and comparatives aside: an amount, blinking, one device only
     follow_up: frozenset[str]  # every word of a request that only continues the one before: on, louder, to, percent
+    bare: frozenset[str]  # with `follow_up`, words of a request that names no device, room or thing: open, now, yes
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +89,10 @@ class Rooms:
 
     words: str  # rooms and floors, also inside compounds
     before_room: str  # the words before a room's name (in the); plain word list
+    kinds: dict[str, str]  # by kind of room, the same keys in every language: its words, also inside compounds
+    kind_parts: dict[str, str]  # by kind of room: what else in an area's name may stand for it (Living/Dining Room)
+    several: str  # a word of an area that holds several rooms: a floor, a house, a flat
+    elsewhere: str  # what makes a sentence that names a room one about the others: everywhere, except, only in
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +103,45 @@ class Locks:
     locked: str
     split: str = ""  # a split verb: the lock verb first, its particle last in the group "particle"; empty: none
     unlock_particles: frozenset[str] = frozenset()  # the particles of `split` that unlock
+
+
+@dataclass(frozen=True, slots=True)
+class Orders:
+    """What tells an order from a question, a report, a condition or a "don't" (decider/orders.py)."""
+
+    imperative: str  # verbs that open an order
+    polite: str  # orders put as a question or a wish
+    asks_or_tells: str  # auxiliary and question words: with them a sentence asks or tells how something is
+    condition: str
+    leave: str  # to leave something as it is
+    or_not: str  # what ends a statement as a question, or offers both answers
+    lasting: str  # what makes a "don't" one for good: never, from now on, remember
+    not_so: str  # a negation that asks for less, no "don't"
+    opening: str  # words before an order that say nothing about it
+    state_opens: str  # the verbs that open a question for a state
+    state: str  # the states such a question names
+    beside_state: frozenset[str]  # what else it may hold, a device's and a room's names aside
+
+
+@dataclass(frozen=True, slots=True)
+class Directions:
+    """Whether a text says on or off, open or close, sound off or on (decider/directions.py)."""
+
+    on: str
+    off: str
+    open: str
+    close: str
+    mute: str
+    unmute: str  # wins over `mute`, whose words it may hold
+
+
+@dataclass(frozen=True, slots=True)
+class Covers:
+    """Words for a cover, by what it may be (decider/command.py)."""
+
+    doors: str  # doors, gates, garages, windows
+    any_door: str  # those of `doors` that say nothing about which one
+    shades: str  # what shades a window
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,10 +164,14 @@ class Lists:
 
 @dataclass(frozen=True, slots=True)
 class Media:
-    """How a request names what to play (decider/media.py); plain word lists."""
+    """How a request names what to play (decider/media.py); plain word lists, `play_not` aside."""
 
     play: str  # the words that start a request to play
+    play_not: str  # a request not to play something
     play_end: str  # the closing particle or verb of a request to play
+    play_last: str  # the verb to play at the end of a request
+    filler: str  # words between the verb and the name: mal, mir
+    put_on: str  # to play something by switching it on, the name as `name`
     kind_articles: str
     kinds: str  # playlist, album, song
     by: str  # between a title and its artist
@@ -135,6 +187,7 @@ class Lights:
 
     words: str  # inside compounds too
     generic: str  # light as such, no kind of light
+    of_the_room: str  # those of `generic` that mean a room's lights, not one lamp
     not_a_kind: frozenset[str]  # words before a light word that make no kind of light
 
 
@@ -160,6 +213,7 @@ class Levels:
     more: str  # words for an amount that leave the way open: more, less, further, another
     at: str  # the word before a level: to 20 percent
     by: str  # the word before an amount: by 20 percent
+    partly: str  # how far without a number: a bit, half way
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +229,14 @@ class Timers:
     half: str  # a half before a unit
     one_and_a_half: str
     joins: str  # the word between two parts of one duration (and)
+    delay: str  # the word before a duration after which something is to happen (in)
+    for_a_while: str  # the word before a duration something is to last (for)
+    other_times: str  # any other time beside a duration: daily, always, tomorrow, at 6
+    unread: str  # words, days aside, that leave a time in an order whose times were read: soon, at night
+    then: str  # the words that join a second order to the first: and, then
+    follows: str  # those of `then` before what is to follow the first order
+    after: str  # the word before a duration counted from the first order
+    ending: frozenset[str]  # what the order that follows may say beside on or off: again; a pronoun may mean another device
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +263,9 @@ class Language:
     requests: Requests
     rooms: Rooms
     locks: Locks
+    orders: Orders
+    directions: Directions
+    covers: Covers
     lists: Lists
     media: Media
     lights: Lights

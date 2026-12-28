@@ -1,4 +1,7 @@
-"""HA's play and volume tools with the player checked, as HA's own report success once the action is sent."""
+"""HA's play, media search and volume tools with the player checked.
+
+HA's own report success once an action is sent, and name no reason for an offline player.
+"""
 
 from homeassistant.components.media_player import (
     ATTR_MEDIA_CONTENT_ID,
@@ -14,14 +17,17 @@ from ..playback import async_started, now_playing, playback_of, unchanged
 from ..volume import VOLUME_INTENTS, asked_by, async_volume_problem
 
 PLAY_TOOL = "media_player__play_media"
-# The players HA's play tool chooses from.
+SEARCH_TOOL = "media_player__search_media"
+# The players HA's play and search tools choose from.
 _PLAYS = MediaPlayerEntityFeature.SEARCH_MEDIA | MediaPlayerEntityFeature.PLAY_MEDIA
 
 
 def checked(tool: llm.Tool) -> llm.Tool:
-    """HA's play and volume tools checked; any other tool as it is."""
+    """HA's play, media search and volume tools checked; any other tool as it is."""
     if tool.name == PLAY_TOOL:
         return CheckedPlay(tool)
+    if tool.name == SEARCH_TOOL:
+        return CheckedSearch(tool)
     if isinstance(tool, llm.IntentTool) and tool.intent_type in VOLUME_INTENTS:  # by intent: names carry a prefix
         return CheckedVolume(tool)
     return tool
@@ -73,12 +79,8 @@ class CheckedPlay(llm.Tool):
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> llm.ToolResult | JsonObjectType:
         """Play on the player HA's tool picks, once it is available; HomeAssistantError when nothing new plays."""
-        # Read as HA's tool reads them: without the blank values models often send.
-        args = self.parameters({key: value for key, value in tool_input.tool_args.items()
-                                if not intent.is_blank_slot_value(value)})
-        player = _player(hass, llm_context, args)
-        if player.state == STATE_UNAVAILABLE:
-            raise HomeAssistantError(f"{player.name} is unavailable: nothing plays")
+        args = _args(self.tool, tool_input)
+        player = _available_player(hass, llm_context, args)
         before = playback_of(player)
         await self.tool.async_call(hass, tool_input, llm_context)
         if (started := await async_started(hass, player.entity_id, before)) is None:
@@ -89,8 +91,38 @@ class CheckedPlay(llm.Tool):
         return llm.ToolResult(data={"success": True, "player": player.name, "now_playing": now_playing(started)})
 
 
+class CheckedSearch(llm.Tool):
+    """HA's media search, which fails on an unavailable player without naming it as the reason."""
+
+    def __init__(self, tool: llm.Tool) -> None:
+        """Take HA's tool as the model sees it."""
+        _seen_as(self, tool)
+        self.tool = tool
+
+    async def async_call(
+        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    ) -> llm.ToolResult | JsonObjectType:
+        """Search on the player HA's tool picks; HomeAssistantError when it is unavailable."""
+        _available_player(hass, llm_context, _args(self.tool, tool_input))
+        return await self.tool.async_call(hass, tool_input, llm_context)
+
+
+def _args(tool: llm.Tool, tool_input: llm.ToolInput) -> dict:
+    """The call's arguments as HA's media tools read them: without the blank values models often send."""
+    return tool.parameters({key: value for key, value in tool_input.tool_args.items()
+                            if not intent.is_blank_slot_value(value)})
+
+
+def _available_player(hass: HomeAssistant, llm_context: llm.LLMContext, args: dict) -> State:
+    """The player the arguments name; HomeAssistantError when it is unavailable."""
+    player = _player(hass, llm_context, args)
+    if player.state == STATE_UNAVAILABLE:
+        raise HomeAssistantError(f"{player.name} is unavailable: nothing can play on it")
+    return player
+
+
 def _player(hass: HomeAssistant, llm_context: llm.LLMContext, args: dict) -> State:
-    """The one player the arguments name, matched as HA's play tool matches it."""
+    """The one player the arguments name, matched as HA's play and search tools match it."""
     constraints = intent.MatchTargetsConstraints(
         name=args.get("player_name"), area_name=args.get("player_area"), floor_name=args.get("player_floor"),
         domains={"media_player"}, assistant=llm_context.assistant, features=_PLAYS, single_target=True,

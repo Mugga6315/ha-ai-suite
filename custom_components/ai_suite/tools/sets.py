@@ -41,7 +41,8 @@ async def _nothing_to_check(_hass: HomeAssistant, _data: dict) -> str | None:
 TOOL_SETS = {
     SUBENTRY_HISTORY: ToolSet(
         form=SettingsForm(
-            subentry_type=SUBENTRY_HISTORY, title="History", fields=history.subentry_schema, check=_nothing_to_check
+            subentry_type=SUBENTRY_HISTORY, title="History", fields=history.subentry_schema, check=_nothing_to_check,
+            for_agents=True,
         ),
         build=history.build,
         problem=history.async_problem,
@@ -53,13 +54,15 @@ TOOL_SETS = {
             title="Calendar",
             fields=calendar.subentry_schema,
             check=calendar.async_check_default_calendar,
+            for_agents=True,
         ),
         build=calendar.build,
         with_entry=True,
     ),
     SUBENTRY_EMBY: ToolSet(
         form=SettingsForm(
-            subentry_type=SUBENTRY_EMBY, title="Emby", fields=emby.subentry_schema, check=emby.async_validate
+            subentry_type=SUBENTRY_EMBY, title="Emby", fields=emby.subentry_schema, check=emby.async_validate,
+            for_agents=True,
         ),
         build=emby.build,
         problem=emby.async_validate,

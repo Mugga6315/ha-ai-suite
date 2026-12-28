@@ -20,8 +20,9 @@ Second Brain gives the assistant a memory it keeps as plain markdown in a git re
 - **Memory (Second Brain):** the assistant remembers what it is told, keeps it as markdown notes, and commits every
   change to git so it can be read and reverted.
 - **Household rules:** rules written in plain words ("Spiel Artist 1 means the band") are compiled for the decision
-  model, so it follows them too.
-- **Self-improvement:** a background review notes the turns that went wrong and turns repeated mistakes into rules.
+  model, so it follows them too. They hold for the agents that use Memory.
+- **Self-improvement:** a background review notes the turns that went wrong and suggests rules against repeated
+  mistakes; you decide which ones count.
 - **Reply check:** before a reply is spoken, AI Suite checks it for a wrong language, numbers no tool gave, or raw
   tool-call text, and asks the model once more.
 - **Trace export (optional):** a record of every turn can be sent to a trace receiver of your own.
@@ -33,7 +34,8 @@ Second Brain gives the assistant a memory it keeps as plain markdown in a git re
 2. When it is sure, AI Suite carries the request out through Home Assistant and an answer model words the reply
    ("The kitchen light is on").
 3. When it is not sure, or the request is not one it handles, the text model answers it with its tools, or the
-   fallback agent does.
+   fallback agent does. With a question about a current state, the text model also gets the state of the devices you
+   expose (of the room asked about, or of the whole home unless that is too long), so it answers without a tool call.
 
 The decision model handles:
 
@@ -46,7 +48,11 @@ The decision model handles:
   blinds 50 percent down") goes to the text model;
 - a short request that names nothing ("and off again", "louder", "to 40 percent"), for the one device the turn
   before was about, within five minutes, and only for a light, fan, thermostat, speaker or TV (a plug that carries a
-  lamp or fan is followed once it is shown as a light or fan in Home Assistant);
+  lamp or fan is followed once it is shown as a light or fan in Home Assistant). A plain
+  switch may open a door, so a request recognized as naming nothing leaves it to the text model;
+- a cover that Home Assistant does not show as a blind, shade, shutter, curtain or awning may be a door: it is opened,
+  closed or set only when the request names it (its name, its room, or a word such as garage, gate or door) or the turn
+  before did (its name or its room);
 - shopping and to-do lists: add, tick off, remove, read;
 - the current state or value of a device or sensor;
 - the weather of a coming day or days, what is in the calendar on a day, what comes next or came last, or when an
@@ -76,9 +82,10 @@ A play or a volume change counts as done only when the player shows it.
 2. Restart Home Assistant.
 3. Settings > Devices & services > Add integration > **AI Suite**, and enter the two servers. AI Suite starts with its
    History and Calendar tool sets.
-4. On the AI Suite entry, choose **Add conversation agent**. Under Tools > LLM APIs, select **Assist** and **AI Suite**.
+4. On the AI Suite entry, choose **Add conversation agent**. Under Tools, tick **History** and **Calendar** (From AI
+   Suite) and **Device control** (From other integrations).
 5. Select the agent in a voice assistant: Settings > Voice assistants.
-6. Optional: add **Memory** on the AI Suite entry, then select **Second Brain** under the agent's Tools > LLM APIs.
+6. Optional: add **Memory** on the AI Suite entry. It asks which agents use it.
    AI Suite raises a repair issue while Memory is set up and no agent uses it.
 
 AI Suite's memory replaces the separate Second Brain integration; remove that one first.
@@ -133,7 +140,8 @@ Each agent is a conversation agent you can select in a voice assistant. Add as m
 
 | Setting | What it does |
 |---|---|
-| **LLM APIs** | The tool sets the model may use: Assist (control and read devices), AI Suite (its tool sets), Second Brain (memory), and any other integration's. |
+| **From AI Suite** | What the model may use of the parts on the AI Suite entry: Memory and the tool sets. A part added later asks which agents use it; an agent never gets one's tools without its tick. Without Memory's tick, it does not follow the household rules either. |
+| **From other integrations** | The other tools the model may use: Device control (Home Assistant's tools for your devices) and any integration's LLM API. |
 | **Tools left out** | Single tools the model does not get. Fewer tools make small models more reliable. The list shows the tools of the saved APIs: after changing the APIs, save and open the settings again. |
 | **Allow parallel tool calls** | Default on. The model may call several tools in one round. Off: one tool per round. |
 
@@ -165,9 +173,10 @@ name the decision model starts itself, as the same kind of timer):
   is offline or cannot announce, it becomes a Home Assistant notification.
 - **Commands for later:** "turn off the TV in 30 minutes", "turn on the fan at 15:30", "turn on the fan for 10
   minutes". The command runs at its time with the tool and arguments the model chose, without the model, as the user
-  who asked. If the call fails (the device or its tool is gone), that is said on the satellite it was asked on, else
-  it becomes a Home Assistant notification. A device that is only unavailable at that time is skipped by Home
-  Assistant without an error, so nothing is said.
+  who asked. If the call fails (the device or its tool is gone, or the device is unavailable at that time), that is
+  said on the satellite it was asked on, else it becomes a Home Assistant notification. Several commands of one
+  request are read back with their delays and, unless all run within 5 minutes, their clock times ("at 18:30 and two
+  hours later, at 20:30"), so that a misunderstood delay is heard.
 - Both survive a restart; one whose time passed while Home Assistant was down is dropped. They also run while AI
   Suite waits for its LLM server to come up. Disabling AI Suite does not stop them until Home Assistant restarts;
   removing it deletes them.
@@ -190,8 +199,8 @@ reaches AI Suite at all:
 
 ## Tool sets
 
-AI Suite's own tools, on its LLM API **AI Suite**. Each set is added and removed on the AI Suite entry and works
-without Memory. History and Calendar come with AI Suite; Emby is added when wanted. History and Emby have a status
+AI Suite's own tools. Agents of other integrations find them as the LLM API **AI Suite**, and Memory as
+**Second Brain**. Each set is added and removed on the AI Suite entry and works without Memory. History and Calendar come with AI Suite; Emby is added when wanted. History and Emby have a status
 entity. With Memory set up, a tool call the model got wrong is also noted in the store's `failures.md` for
 Self-improvement.
 
@@ -213,7 +222,8 @@ raises a repair issue while none are.
 `add_calendar_event` adds an entry: all day (a birthday, a holiday, over one or several days) or at a time, with its
 end or its length. For an appointment without an end or a length, the assistant asks how long it lasts instead of
 guessing one. It only adds; it does not change or delete entries. The calendar must be exposed and able to take new
-entries (Local Calendar and CalDAV can, a Remote Calendar cannot). Without a calendar named in the request, the entry
+entries (Local Calendar and CalDAV can, a Remote Calendar cannot). The same entry is not added twice, and one that is
+over only when the past is meant. Without a calendar named in the request, the entry
 goes to the default calendar, else to the only calendar that can take it; with several and no default, the assistant
 asks which one.
 
@@ -256,14 +266,17 @@ CORE.md              context of your own, in every prompt
 INDEX.md             generated routing table
 memories/            raw notes per topic
   rules.md           household rules, in every prompt
-  self_improving.md  rules the self-improvement learned, in every prompt
+  self_improving.md  learned rules you accepted, in every prompt
   not_a_defect.md    behaviour that is fine, never flagged or learned from
 failures.md          what went wrong, the self-improvement's input
+suggestions.md       learned rules that wait for your answer, and the ones you rejected; in no prompt
 wiki/                curated pages the librarian writes
 log.md               what the nightly passes changed
 ```
 
-Everything is markdown in a git repository: `git log` shows every change, `git revert` undoes any of them.
+Everything is markdown in a git repository: `git log` shows every change, `git revert` undoes any of them. Only
+`failures.md` and `suggestions.md` stay out of git, because they quote what people said and git keeps a line for good.
+What a version up to 0.2.4 committed stays in the history, and checking out a commit from then overwrites both files.
 
 ### Librarian
 
@@ -275,21 +288,44 @@ and writes the routing the index uses. Has a status entity for the LLM server.
 
 ### Self-improvement
 
-After every turn the text model answers, a background review checks what was asked, which tools ran and what was
-answered. A misfire (a wrong claim, an over-broad action, a rule ignored, the wrong language) or a detour (the right
-answer with more tool calls than needed) becomes a line in `failures.md`; clean turns write nothing. A request the
-decision model carried out itself is reviewed only in a conversation the text model already answered in.
+Every turn the text model answered gets one background review, once you have spoken again or the conversation is over:
+what was asked, which tools ran, what they answered, what was said, and whether your next message corrects it. A
+misfire (something told that no tool showed, the wrong device, a rule of yours ignored, the wrong language) or a
+detour (the right answer with more tool calls than needed) becomes a line in `failures.md`; clean turns write
+nothing. A request the decision model carried out itself is not reviewed.
 
-Each night a second pass reads those lines. Only a pattern seen in two or more of them becomes a rule, at most three
-a night, written to `memories/self_improving.md`. The pass also retracts learned rules that turn out wrong. Your
-`rules.md` is never changed. A bullet in `memories/not_a_defect.md` marks a behaviour as fine: it is not flagged
-again, no rule is learned from it, and a learned rule that contradicts it is retracted. That file goes only to the
-review, never to the assistant.
+A line quotes the start of the request. The quote is taken out once you have answered the rule suggested from it, or
+after 30 days when no rule came from it.
+
+Each night a second pass reads those lines and **suggests** rules. Only a pattern seen on two days or more becomes a
+suggestion, at most three a night. A detour never becomes one, as such a rule would make the assistant look less before
+it answers, and neither does a review's opinion of what you meant.
+
+Nothing counts before you say so. You answer on the **Learned rules** page, for administrators only: the settings of
+Self-improvement link to it (Settings > Devices & services > AI Suite, **Configure** on Self-improvement), and while
+something waits, a notice under Settings > System > Repairs does too. Ignoring the notice changes nothing; the rules
+keep waiting on the page. Without Self-improvement the learned rules stay in use; the form that adds it links to the page.
+
+- **Suggested:** each new rule with the mistakes behind it, to accept, edit or reject. An accepted rule goes into
+  `memories/self_improving.md` and is read before every request. The pass also questions learned rules that look wrong,
+  for example one that contradicts your `rules.md`, which is never changed; such a rule stays in use until you remove it.
+- **In use:** the rules in `memories/self_improving.md`, one per line; an indented line goes on with the rule above it.
+  The assistant reads only the rules that fit into 2000
+  characters, from the top, and the page shows which do. Similar rules are listed together, so that you can merge them
+  into one; nothing merges by itself. Rules learned by a version that did not ask are marked until you keep or remove
+  them.
+- **Rejected:** the rules you rejected or removed, which are not suggested again, and a way to bring them back.
+
+With ten suggestions waiting the pass adds none. They are kept in `suggestions.md`.
+
+A bullet in `memories/not_a_defect.md` marks a behaviour as fine: it is not flagged again and no rule is suggested from
+it. That file goes only to the review, never to the assistant.
 
 - **Thinking effort** (default high).
 - **Time of the nightly pass** (default 03:30). `ai_suite.learn` runs it at once.
 
-Each reviewed turn costs one background-model request, run one at a time and never blocking the conversation.
+Each reviewed turn costs one background-model request. They run one at a time and only while nobody is talking to the
+assistant: a new request stops a running review, which is asked for again later, three times at most.
 
 ## Trace monitor export
 
@@ -312,8 +348,8 @@ A record holds what was said and the full prompts; the agent's settings go with 
 
 | Action | What it does |
 |---|---|
-| `ai_suite.consolidate` | Runs the Librarian now. New memories wait until it finishes, up to 10 minutes on a slow model. |
-| `ai_suite.learn` | Runs the Self-improvement pass now. |
+| `ai_suite.consolidate` | Runs the Librarian now. |
+| `ai_suite.learn` | Runs the Self-improvement pass now. It suggests rules; they wait for your answer on the Learned rules page. |
 
 Both take no fields and return a summary of what changed as `result` (read it with `response_variable`). A run with
 nothing to do succeeds and says so. An action fails when AI Suite is not loaded, when its feature (each needs Memory
@@ -329,6 +365,9 @@ missing or over the limits (for example more than three new rules).
   device in it. If the area is the same room as the one that holds the devices, move them into it, or delete it and add
   its name as an alias of that area; if it is a room of its own, ignore the issue. Raised only while an agent uses the
   decision model.
+- **Repair issue "A household rule cannot be prepared for the decision model":** a rule in `memories/rules.md` could not
+  be translated for at least ten minutes, and every request goes to the text model meanwhile. The issue names the rule
+  and the reason, and goes away once the rule is translated or gone.
 - **System health** (Settings > System > Repairs > ⋮ > System information): shows the tool sets and features, whether
   the LLM server answers, whether the store's folder is there, and whether the Emby server answers.
 - **Debug logs:** the entry's ⋮ menu > **Enable debug logging**, or in `configuration.yaml`:

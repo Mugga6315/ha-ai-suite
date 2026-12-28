@@ -12,10 +12,18 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er, intent
 from homeassistant.util import dt as dt_util
 
-from .agent.schedule import TIMER_TOOL, Schedule, async_start_timer, time_left
+from .agent.schedule import (
+    SCHEDULE_TOOL,
+    TIMER_TOOL,
+    Schedule,
+    async_schedule_intents,
+    async_schedule_while,
+    async_start_timer,
+    time_left,
+)
 from .const import AGENT_PLATFORM, DOMAIN
 from .decider import command as decided
-from .decider.api import DONE, NOT_POSSIBLE, NOTHING_TO_DO
+from .decider.api import DONE, NOT_POSSIBLE, NOTHING_TO_DO, PLANNED
 from .decider.calendar import (
     AHEAD_DAYS,
     BACK_DAYS,
@@ -33,7 +41,7 @@ from .decider.calendar import (
 )
 from .decider.changes import change_fact, last_change
 from .decider.days import day_named, days_asked, past_day_asked
-from .decider.decision import Candidate, RoomGroup, located, read_answer
+from .decider.decision import Candidate, RoomGroup, Target, located, read_answer
 from .decider.forecast import forecast_days, forecast_facts
 from .decider.lists import (
     LIST_ACTIONS,
@@ -50,6 +58,8 @@ from .decider.turn import HandOff, Timings, describe
 from .home import current_level, read_calendars, state_words, unavailable_reason
 from .monitor import recorder as monitor
 from .playback import async_started, names, now_playing, playback_of, unchanged
+from .tools.spec import ToolError
+from .tools.when import in_words
 from .volume import asked_by, async_volume_problem
 
 # Player states whose media attributes are what plays now; other states keep the last title.
@@ -99,6 +109,8 @@ class HomeActions:
                 return await self._calendar()
             case decided.TimerRequest():
                 return await self._timer(command)
+            case decided.Later():
+                return await self._later(command)
             case decided.PastRequest():
                 return await self._past(command)
             case decided.ChangeRequest():
@@ -124,11 +136,42 @@ class HomeActions:
         asked = asked_by(command.intent, command.slots)
         if asked is not None and (problem := await async_volume_problem(self.hass, response.matched_states, asked)):
             return self._note(f"{NOT_POSSIBLE}: {problem}")
-        value = next((v for k, v in command.slots.items() if k not in ("name", "domain", "area")), None)
-        target = command.target.label if isinstance(command.target, RoomGroup) else command.target.name
         if before is not None:  # the user said an amount: with the level reached the reply can name it
+            target, value = _said_target(command.target), _value(command)
             return self._note(f"{DONE}: {command.action} {target} now {value:g}, was {before:g}")
-        return self._note(f"{DONE}: {command.action} {target}" + (f" {value}" if value else ""))
+        return self._note(f"{DONE}: {_said(command)}")
+
+    async def _later(self, request: decided.Later) -> intent.IntentResponse:
+        """Plan the command and what ends it; without a delay the command runs now."""
+        done = None
+        if not request.delay:
+            done = (await self.async_run(request.command)).speech["plain"]["speech"]
+            if not done.startswith(DONE):
+                return self._note(done)
+        steps = [(request.command, request.delay)] if request.delay else []
+        if request.ending is not None:
+            steps.append((request.ending, request.lasts))
+        self.timings.mark(f"later:{describe(request.command.target)}")
+        try:
+            await self._schedule(steps, ends_a_while=request.ending is not None)
+        except (ToolError, HomeAssistantError) as err:
+            ran = f"{done}, so do not do that again; " if done else ""
+            raise HandOff(f"{ran}a command for later: {err}") from err
+        return self._note("\n".join([*([done] if done else []), *_said_steps(steps)]))
+
+    async def _schedule(self, steps: list[tuple[decided.Command, int]], *, ends_a_while: bool) -> None:
+        """Schedule the commands as the text model's tool does (agent/schedule.py), each counted from the one before."""
+        commands = [{"tool": command.intent, "arguments": command.slots, "in_seconds": seconds}
+                    for command, seconds in steps]
+        # No HA action: shown in the trace under the integration's domain and the tool's name.
+        trace = monitor.service_opened(DOMAIN, SCHEDULE_TOOL, {"commands": commands})
+        schedule = async_schedule_while if ends_a_while else async_schedule_intents
+        try:
+            await schedule(self.hass, self.schedule, commands, self.user_input.as_llm_context(AGENT_PLATFORM))
+        except (ToolError, HomeAssistantError) as err:
+            monitor.step_failed(trace, err)
+            raise
+        monitor.action_returned(trace, None)
 
     def _at_new_level(self, command: decided.Command) -> tuple[decided.Command, float]:
         """The command with the level its amount leads to, and the device's level now; HandOff when that is unknown."""
@@ -406,6 +449,29 @@ class HomeActions:
             response.response_type = intent.IntentResponseType.QUERY_ANSWER
         response.async_set_speech(speech)
         return response
+
+
+def _said(command: decided.Command) -> str:
+    """The command as the answer model reads it: action, target, value."""
+    value = _value(command)
+    return f"{command.action} {_said_target(command.target)}" + (f" {value}" if value else "")
+
+
+def _said_steps(steps: list[tuple[decided.Command, int]]) -> list[str]:
+    """What is planned, one line per command, each time counted from the one before."""
+    lines: list[str] = []
+    for command, seconds in steps:
+        time = in_words(timedelta(seconds=seconds))
+        lines.append(f"{PLANNED}: {_said(command)} {f'{time} after that' if lines else f'in {time}'}")
+    return lines
+
+
+def _said_target(target: Target) -> str:
+    return target.label if isinstance(target, RoomGroup) else target.name
+
+
+def _value(command: decided.Command) -> Any:
+    return next((v for k, v in command.slots.items() if k not in ("name", "domain", "area")), None)
 
 
 def _event_time(event: Event) -> datetime:

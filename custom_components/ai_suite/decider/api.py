@@ -89,9 +89,11 @@ def _checked(question: dict, answer: Any) -> dict:
 ANSWER_MAX_TOKENS = 160
 # The heads of the result notes the code writes for the answer step. The answer prompt explains each, as a tool
 # description would: unexplained, small answer models speak the note as it is, action id and all.
-DONE, NOT_POSSIBLE, NOTHING_TO_DO = "Done", "Not possible", "Nothing to do"
+DONE, PLANNED, NOT_POSSIBLE, NOTHING_TO_DO = "Done", "Planned", "Not possible", "Nothing to do"
 _NOTES = {
     f"{DONE}: <action> <device> <value>": "it happened. Confirm it in plain words.",
+    f"{PLANNED}: <action> <device> <value> in <time>": "it has not happened yet and will when that time is over. "
+                                                       "Confirm it with the time.",
     f"{NOT_POSSIBLE}: <reason>": "nothing was done. Say why, in plain words.",
     f"{NOTHING_TO_DO}: ...": "the user greeted, thanked or said goodbye. Reply briefly and kindly.",
 }
@@ -134,6 +136,10 @@ SPLIT_MAX_TOKENS = 300
 HAND_OFF_NOTE = (
     'A decision model read this request first and passed it to you (its reason: "{reason}"). Handle the whole '
     "request yourself, with your tools as usual. Do not mention the decision model to the user."
+)
+# Added when code read two times in the request: a text model takes the second one as counted from now.
+TWO_TIMES_NOTE = (
+    "Its times, read by code: the first command runs {delay} from now, the one that ends it {lasts} after the first."
 )
 
 

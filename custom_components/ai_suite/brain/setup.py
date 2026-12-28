@@ -18,6 +18,7 @@ from homeassistant.helpers import issue_registry as ir, llm
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.start import async_at_started
 
+from ..agent.settings import CONF_OWN_TOOLS
 from ..const import DOMAIN
 from .analyzer import TurnAnalyzer
 from .background import RunFailed, background_client, memory_subentry, subentry_of
@@ -35,12 +36,14 @@ from .const import (
     DEFAULT_SELF_IMPROVE_EFFORT,
     LOGGER,
     SUBENTRY_LIBRARIAN,
+    SUBENTRY_MEMORY,
     SUBENTRY_SELF_IMPROVE,
 )
 from .learner import RuleLearner
-from .llm_api import BrainAPI
+from .llm_api import FAILING_ISSUE, BrainAPI
 from .store import Store
 from .store_location import unsafe_store_location
+from .suggestions import RuleReview, async_forget
 from .waiting import WaitingBrainAPI
 
 STORE_ISSUE = "store_unavailable"
@@ -54,12 +57,34 @@ class Brain:
 
     api: BrainAPI | WaitingBrainAPI
     store: Store
+    review: RuleReview | None = None  # None while the store is away
     consolidator: Consolidator | None = None
     learner: RuleLearner | None = None
+    analyzer: TurnAnalyzer | None = None
+
+    @callback
+    def turn_started(self) -> None:
+        """A user is waiting for an answer: background work leaves the text model to the turn."""
+        if self.analyzer is not None:
+            self.analyzer.yield_to_user()
+
+    @callback
+    def states_sent(self, conversation_id: str, states: str) -> None:
+        """The conversation's running turn got these live states with its request: its review needs them."""
+        if self.analyzer is not None:
+            self.analyzer.states_sent(conversation_id, states)
 
 
 async def async_setup_brain(hass: HomeAssistant, entry: ConfigEntry) -> Brain | None:
     """Set up memory when the Memory subentry exists; None without it or when its store cannot be used."""
+    ir.async_delete_issue(hass, DOMAIN, FAILING_ISSUE)  # counted again from here, if rules are compiled at all
+    brain = await _set_up(hass, entry)
+    if brain is None:
+        async_forget(hass)  # the answers would have nowhere to go
+    return brain
+
+
+async def _set_up(hass: HomeAssistant, entry: ConfigEntry) -> Brain | None:
     memory = memory_subentry(entry)
     if memory is None:
         for issue_id in (STORE_ISSUE, STORE_OFFLINE_ISSUE, API_TAKEN_ISSUE):
@@ -93,8 +118,11 @@ async def async_setup_brain(hass: HomeAssistant, entry: ConfigEntry) -> Brain | 
     # Rules stored by another compiler version (an update) are compiled again before the first request needs them;
     # once Home Assistant has started, as the compile reads the home's devices.
     entry.async_on_unload(async_at_started(hass, _compile_ahead))
-    brain = Brain(api, store, consolidator=_setup_consolidator(hass, entry, store))
-    brain.learner = _setup_self_improvement(hass, entry, store)
+    review = RuleReview(hass, entry, store)
+    brain = Brain(api, store, review, consolidator=_setup_consolidator(hass, entry, store))
+    if self_improvement := _setup_self_improvement(hass, entry, store, review):
+        brain.analyzer, brain.learner = self_improvement
+    await review.async_update_issue()
     _check_setup_gaps(hass)
     return brain
 
@@ -143,7 +171,8 @@ def _record_store_initialized(hass: HomeAssistant, entry: ConfigEntry, memory: C
 def _check_setup_gaps(hass: HomeAssistant) -> None:
     """Raise a repair issue while no conversation agent uses memory."""
     selected = any(
-        BRAIN_API_ID in (sub.data.get("llm_hass_api") or [])
+        SUBENTRY_MEMORY in (sub.data.get(CONF_OWN_TOOLS) or []) if other.domain == DOMAIN
+        else BRAIN_API_ID in (sub.data.get("llm_hass_api") or [])
         for other in hass.config_entries.async_entries()
         for sub in other.subentries.values()
     ) or any(BRAIN_API_ID in (other.options.get("llm_hass_api") or []) for other in hass.config_entries.async_entries())
@@ -165,7 +194,9 @@ def _hour_minute(value: str) -> tuple[int, int]:
     return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
 
 
-def _setup_self_improvement(hass: HomeAssistant, entry: ConfigEntry, store: Store) -> RuleLearner | None:
+def _setup_self_improvement(
+    hass: HomeAssistant, entry: ConfigEntry, store: Store, review: RuleReview
+) -> tuple[TurnAnalyzer, RuleLearner] | None:
     """The per-turn review and the nightly pass that turns its notes into rules, if the feature is added."""
     subentry = subentry_of(entry, SUBENTRY_SELF_IMPROVE)
     if subentry is None or (client := background_client(hass, entry)) is None:
@@ -173,10 +204,9 @@ def _setup_self_improvement(hass: HomeAssistant, entry: ConfigEntry, store: Stor
     effort = subentry.data.get(CONF_SELF_IMPROVE_EFFORT, DEFAULT_SELF_IMPROVE_EFFORT)
     analyzer = TurnAnalyzer(hass, entry, store, client, effort)
     entry.async_on_unload(async_subscribe_chat_logs(hass, analyzer.on_chat_log))
-    entry.async_on_unload(analyzer.async_shutdown)
-    learner = RuleLearner(hass, store, client, effort)
+    learner = RuleLearner(hass, store, client, effort, review)
     _schedule(hass, entry, "learner", learner.async_run, subentry.data.get(CONF_LEARN_TIME, DEFAULT_LEARN_TIME))
-    return learner
+    return analyzer, learner
 
 
 def _setup_consolidator(hass: HomeAssistant, entry: ConfigEntry, store: Store) -> Consolidator | None:

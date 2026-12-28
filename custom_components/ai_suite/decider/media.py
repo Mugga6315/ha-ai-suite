@@ -8,7 +8,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 import re
 
-from ..languages import alternatives, merged
+from ..languages import LANGUAGES, alternatives, merged, pattern
+from .decision import words
+from .directions import says_on_or_off
+from .orders import opens_with_a_verb, without_asking
 from .turn import HandOff
 
 # Music Assistant's media types that a voice request names (its play_media `media_type`).
@@ -21,13 +24,19 @@ MEDIA_TYPES = {
 }
 
 _POLITE = re.compile(rf"\b{alternatives(lambda language: language.polite)}\b", re.IGNORECASE)
+_PLAY_NOT = pattern(lambda language: language.media.play_not)
 _PLAY = re.compile(rf"^{alternatives(lambda language: language.media.play)}\s+", re.IGNORECASE)
 _PLAY_END = re.compile(rf"\s+{alternatives(lambda language: language.media.play_end)}$", re.IGNORECASE)
+_PLAY_LAST = re.compile(rf"\s+{alternatives(lambda language: language.media.play_last)}$", re.IGNORECASE)
+_FILLER = re.compile(rf"^(?:{alternatives(lambda language: language.media.filler)}\s+)+", re.IGNORECASE)
 _KIND = re.compile(
     rf"\b{alternatives(lambda language: language.media.kind_articles)}?\s*"
     rf"{alternatives(lambda language: language.media.kinds)}\b",
     re.IGNORECASE,
 )
+_ARTICLE = re.compile(rf"^{alternatives(lambda language: language.media.kind_articles)}\s+", re.IGNORECASE)
+_PUT_ON = [re.compile(rf"^{put_on}$", re.IGNORECASE) for language in LANGUAGES.values()
+           if (put_on := language.media.put_on)]
 _BY = re.compile(rf"\s+{alternatives(lambda language: language.media.by)}\s+", re.IGNORECASE)
 _ROOM_WORDS = alternatives(lambda language: language.rooms.before_room)
 # Words for music in general: before the word for "by", the artist is what to play.
@@ -70,24 +79,73 @@ def type_found(name: str, candidates: Iterable[str], found: dict[str, list[dict]
     return named[0] if len(named) == 1 else None
 
 
-def named_in(text: str, rooms: Iterable[str], room_named: bool) -> tuple[str, str | None]:
+def forbids_playing(text: str) -> bool:
+    """Whether the request is not to play something; a title may hold a negation too."""
+    return _PLAY_NOT.search(text) is not None
+
+
+# A word of a name counts inside a device's longer word from this length on.
+_MIN_PART = 4
+
+
+def named_in(text: str, rooms: Iterable[str], room_named: bool, devices: str = "") -> tuple[str, str | None]:
     """The name and the artist the request names, its room phrase left out; HandOff when no name is left.
 
-    `room_named`: the decider heard a room, which the text may call by a word the home has no alias for.
+    `room_named`: the decider heard a room, which the text may call by a word the home has no alias for. `devices`: the
+    names of the home's devices, which a request may switch on in the same words.
     """
-    rest = _POLITE.sub("", text.strip(" .!?"))
-    rest = _PLAY_END.sub("", _PLAY.sub("", rest.strip()))
+    rooms = list(rooms)
+    request = re.sub(r"\s+", " ", _POLITE.sub("", text.strip(" .!?"))).strip()
+    if not _PLAY.match(request):
+        request = without_asking(request)
+    if _PLAY.match(request):
+        request = _PLAY.sub("", request)
+        if (named := words(request)) and named <= words(devices):  # the device itself, switched on
+            raise HandOff(f"a device to start, or a name to play: {text!r}")
+    elif _PLAY_LAST.search(request):
+        request = _PLAY_LAST.sub("", request)
+    elif says_on_or_off(request):
+        name = _put_on(request, rooms, room_named)
+        if name is None or _shares_a_word(name, devices):  # a decider may take a player's name for one to play
+            raise HandOff(f"a device to switch on or off, or a name to play: {text!r}")
+        request = name
+    elif opens_with_a_verb(request) or _names_a_device(_without_room(request, rooms, room_named), devices):
+        # A verb or a player's name is no part of a title.
+        raise HandOff(f"the words do not say which part is the name to play: {text!r}")
+    rest = _FILLER.sub("", _PLAY_END.sub("", request))
     rest = re.sub(r"\s+", " ", _KIND.sub("", _without_room(rest, rooms, room_named))).strip()
     parts = _BY.split(rest, maxsplit=1)
     name = parts[0]
     artist = re.sub(r"^the\s+", "", parts[1], flags=re.IGNORECASE) if len(parts) > 1 else None
     if artist and name.lower() in _ANYTHING:
         name, artist = artist, None
-    if not name or name.lower() in _ANYTHING:  # music in general: no item to find
+    if not name or _ARTICLE.sub("", name.lower()) in _ANYTHING:  # music in general: no item to find
         raise HandOff(f"nothing to play named in {text!r}")
     if _SKIP.match(name):
         raise HandOff(f"a skip, not a name to play: {text!r}")
     return name, artist
+
+
+def _put_on(request: str, rooms: list[str], room_named: bool) -> str | None:
+    """What a request to switch something on names, its room aside; None for any other request."""
+    # The room may stand behind the particle.
+    for asked in (request, _without_room(request, rooms, room_named)):
+        for put_on in _PUT_ON:
+            if match := put_on.match(asked):
+                return _without_room(match["name"], rooms, room_named)
+    return None
+
+
+def _names_a_device(text: str, devices: str) -> bool:
+    """Whether a word of the text is one of a device's name; a station's own name may hold "radio"."""
+    return _shares_a_word(" ".join(words(text) - _ANYTHING), devices)
+
+
+def _shares_a_word(name: str, devices: str) -> bool:
+    """Whether a word of the name is one of the devices' names or inside one, numbers aside."""
+    known = devices.casefold()
+    return any(word in words(devices) or (len(word) >= _MIN_PART and word in known)
+               for word in words(name) if not word.isdigit())
 
 
 def kind_question(name: str, artist: str | None) -> tuple[str, dict]:
@@ -97,10 +155,14 @@ def kind_question(name: str, artist: str | None) -> tuple[str, dict]:
 
 
 def _without_room(text: str, rooms: Iterable[str], room_named: bool) -> str:
-    """The text without its room phrase: a home's room name, else, when a room was heard, a closing "in <word>"."""
+    """The text without its room phrase: a home's room name, else, when a room was heard, "in <word>" at an end."""
     if names := sorted({room for room in rooms if room}, key=len, reverse=True):
         known = "|".join(re.escape(name) for name in names)
-        cut = re.sub(rf"\s+{_ROOM_WORDS}\s+(?:{known})\b", "", text, flags=re.IGNORECASE)
+        cut = re.sub(rf"(?:^|\s+){_ROOM_WORDS}\s+(?:{known})\b", "", text, flags=re.IGNORECASE)
         if cut != text:
             return cut
-    return re.sub(rf"\s+{_ROOM_WORDS}\s+\w+$", "", text, flags=re.IGNORECASE) if room_named else text
+    if not room_named:
+        return text
+    # The end first: a title may begin like a room phrase.
+    closing = re.sub(rf"\s+{_ROOM_WORDS}\s+\w+$", "", text, flags=re.IGNORECASE)
+    return closing if closing != text else re.sub(rf"^{_ROOM_WORDS}\s+\w+\s+", "", text, flags=re.IGNORECASE)

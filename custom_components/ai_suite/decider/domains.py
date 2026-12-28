@@ -62,6 +62,9 @@ BINARY_SENSOR_CHANGES = {
 }
 DETECTION = frozenset({"detected"})
 
+# HA's cover device classes that shade a window; the others, or none, may be a door, a gate or a garage.
+SHADING = frozenset({"awning", "blind", "curtain", "shade", "shutter"})
+
 READABLE = frozenset(name for name, domain in DOMAINS.items() if domain.readable)
 SWITCHED = frozenset(name for name, domain in DOMAINS.items() if domain.switched)
 TEMPERATURE = frozenset(name for name, domain in DOMAINS.items() if domain.temperature)

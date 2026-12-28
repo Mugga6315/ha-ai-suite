@@ -1,6 +1,8 @@
 """Constants for AI Suite."""
 
 DOMAIN = "ai_suite"
+# The address of the page of the learned rules. No dashboard can take it: theirs always hold a hyphen.
+PAGE_PATH = DOMAIN
 
 # The config entry: the servers every agent of the home shares.
 CONF_DECIDER_URL = "decider_url"  # the /v1/systemone decision server every agent uses

@@ -3,12 +3,15 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 import logging
 from typing import Any, cast
 
 from homeassistant.components import conversation
+from homeassistant.components.fan import FanEntityFeature
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
-from homeassistant.const import STATE_OFF, STATE_UNAVAILABLE
+from homeassistant.components.light import ATTR_SUPPORTED_COLOR_MODES, color_supported
+from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_OFF, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -20,8 +23,9 @@ from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util, slugify
 
 from .decider.calendar import Event
-from .decider.decision import Candidate, RoomGroup, Target, measures
+from .decider.decision import COLOUR, SPEED, Candidate, RoomGroup, Target, measures
 from .decider.household import Household
+from .languages import ascii_spelling
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,9 +50,19 @@ def exposed_candidates(hass: HomeAssistant, household: Household) -> list[Candid
             measures(dict(state.attributes)),
             entity_aliases(hass, state.entity_id) + words.get(state.name.lower(), ()),
             playing=state.domain == "media_player" and state.state == "playing",
+            abilities=_abilities(state),
         )
         for state in exposed_states(hass)
     ]
+
+
+def _abilities(state: State) -> frozenset[str]:
+    """Whether a light takes a colour, or a fan a speed: Home Assistant drops either in silence for one that cannot."""
+    if state.domain == "light" and color_supported(state.attributes.get(ATTR_SUPPORTED_COLOR_MODES)):
+        return frozenset({COLOUR})
+    if state.domain == "fan" and state.attributes.get(ATTR_SUPPORTED_FEATURES, 0) & FanEntityFeature.SET_SPEED:
+        return frozenset({SPEED})
+    return frozenset()
 
 
 def area_aliases(hass: HomeAssistant, household: Household) -> dict[str, list[str]]:
@@ -70,9 +84,16 @@ def exposed_states(hass: HomeAssistant, domain: str | None = None) -> list[State
 
 
 def entity_named(hass: HomeAssistant, given: str, *, domain: str | None = None, exposed_only: bool = True) -> str | None:
-    """The entity `given` names: its id, its name or one of its aliases, in any case; None when no entity fits.
+    """The first of `entities_named`; None when no entity fits."""
+    return next(iter(entities_named(hass, given, domain=domain, exposed_only=exposed_only)), None)
 
-    Exact matches only; an id that does not exist finds the entity of its domain whose name slugifies to it.
+
+def entities_named(
+    hass: HomeAssistant, given: str, *, domain: str | None = None, exposed_only: bool = True
+) -> list[str]:
+    """The entities `given` names: by id, name, an alias or the line of all names HA's live context shows, in any case.
+
+    Exact matches only; an id that does not exist finds the entities of its domain with a name that makes this id.
     `domain`: only its entities. `exposed_only`: only the entities exposed to voice assistants.
     """
 
@@ -83,10 +104,11 @@ def entity_named(hass: HomeAssistant, given: str, *, domain: str | None = None, 
 
     needle = given.strip().lower()
     if not needle:
-        return None
+        return []
     if hass.states.get(needle) is not None:
-        return needle if allowed(needle) else None
+        return [needle] if allowed(needle) else []
     guessed_domain, _, guessed_object = needle.partition(".")
+    guessed_object = slugify(guessed_object) if guessed_object else ""
 
     def fits(entity_id: str, names: Iterable[Any]) -> bool:
         names = [name for name in names if isinstance(name, str)]  # the registry's marker for the computed name is none
@@ -95,16 +117,27 @@ def entity_named(hass: HomeAssistant, given: str, *, domain: str | None = None, 
         return (
             bool(guessed_object)
             and entity_id.startswith(f"{guessed_domain}.")
-            and any(slugify(name) == guessed_object for name in names)
+            and any(guessed_object in _object_ids(name) for name in names)
         )
 
-    for state in hass.states.async_all():
-        if allowed(state.entity_id) and fits(state.entity_id, (state.attributes.get("friendly_name"),)):
-            return state.entity_id
-    for entry in er.async_get(hass).entities.values():
-        if allowed(entry.entity_id) and fits(entry.entity_id, (entry.name, entry.original_name, *(entry.aliases or ()))):
-            return entry.entity_id
-    return None
+    named = [state.entity_id for state in hass.states.async_all()
+             if fits(state.entity_id, (state.attributes.get("friendly_name"),))]
+    named += [entry.entity_id for entry in er.async_get(hass).entities.values()
+              if fits(entry.entity_id, _registry_names(hass, entry))]
+    return [entity_id for entity_id in dict.fromkeys(named) if allowed(entity_id)]
+
+
+def _registry_names(hass: HomeAssistant, entry: er.RegistryEntry) -> list[Any]:
+    """The registry's names of an entity; with aliases also the line HA's live context makes of all its names."""
+    aliases = list(entry.aliases or ())
+    line = [", ".join(er.async_get_entity_aliases(hass, entry))] if len(aliases) > 1 else []
+    return [entry.name, entry.original_name, *aliases, *line]
+
+
+@lru_cache(maxsize=8192)  # every name of the home is asked for at each lookup by a made-up id
+def _object_ids(name: str) -> set[str]:
+    """The object ids a model may make of a name: HA's (ü as u), and with the umlauts written out (ü as ue)."""
+    return {slugify(name), slugify(ascii_spelling(name.lower()))}
 
 
 def entity_aliases(hass: HomeAssistant, entity_id: str) -> tuple[str, ...]:

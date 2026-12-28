@@ -6,6 +6,7 @@ HA's chat log speaks the reply while it arrives.
 from collections.abc import AsyncGenerator, AsyncIterable
 from dataclasses import dataclass
 import json
+import re
 
 import demoji
 from openai.types.chat import ChatCompletionChunk
@@ -18,12 +19,22 @@ from ..monitor import recorder
 
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 
+# Markdown's emphasis and code marks around words on one line: a run of the mark that no space follows, up to the same
+# run that no space precedes and no word follows. A single star around figures alone may be meant (a phone code).
+_MARKED = re.compile(r"(\*{2,3})(?![\s*])([^*\n]*[^\s*])\1(?![\w*])"
+                     r"|(\*)(?![\s*])(?=[^*\n]*[^\W\d_])([^*\n]*[^\s*])\3(?![\w*])"
+                     r"|(`+)(?![\s`])([^`\n]*[^\s`])\5(?![\w`])")
+_MARKS = re.compile(r"\*+|`+")
+
 
 async def deltas(
-    stream: AsyncIterable[ChatCompletionChunk], strip_emojis: bool
+    stream: AsyncIterable[ChatCompletionChunk], strip_emojis: bool, strip_marks: bool
 ) -> AsyncGenerator[conversation.AssistantContentDeltaDict | conversation.ToolResultContentDeltaDict]:
-    """The stream's chunks as one assistant message, then an error result per tool call whose arguments are no JSON."""
-    text, calls = _ReplyText(), _ToolCalls()
+    """The stream's chunks as one assistant message, then an error result per tool call whose arguments are no JSON.
+
+    `strip_marks`: Markdown's emphasis and code marks are left out: a voice reads them, an app may show them raw.
+    """
+    text, calls = _ReplyText(strip_marks), _ToolCalls()
     started = False
     async for chunk in stream:
         if chunk.usage is not None:
@@ -80,10 +91,11 @@ def _set(
 class _ReplyText:
     """Splits the model's text into reasoning (between think tags) and the reply, without its leading blank space."""
 
-    def __init__(self) -> None:
+    def __init__(self, strip_marks: bool) -> None:
         self._in_think = False
         self._reply_started = False
         self._held = ""  # a tag that may be cut by the chunk border
+        self._marks = _MarkedText() if strip_marks else None
 
     def add(self, text: str) -> tuple[str, str]:
         """The reasoning and the reply in this piece of text."""
@@ -104,14 +116,64 @@ class _ReplyText:
     def flush(self) -> tuple[str, str]:
         """What was held back at the end of the stream: it was no tag."""
         held, self._held = self._held, ""
-        return (held, "") if self._in_think else ("", self._visible(held))
+        reply = self._visible("" if self._in_think else held)
+        if self._marks:
+            reply += self._marks.flush()
+        return (held if self._in_think else "", reply)
 
     def _visible(self, reply: str) -> str:
+        if self._marks:
+            reply = self._marks.add(reply)
         if not self._reply_started:
             # A voice reads what it gets, and models often open with line breaks.
             reply = reply.lstrip()
             self._reply_started = bool(reply)
         return reply
+
+
+class _MarkedText:
+    """Leaves Markdown's emphasis and code marks out of a text that comes in pieces."""
+
+    def __init__(self) -> None:
+        self._held = ""  # from a mark whose other end has not come yet
+        self._before = ""  # the character before the held text
+
+    def add(self, text: str) -> str:
+        """The text that is sure by now, without its marks."""
+        self._held += text
+        return self._sure(ended=False)
+
+    def flush(self) -> str:
+        """What was held back at the end of the text."""
+        return self._sure(ended=True)
+
+    def _sure(self, *, ended: bool) -> str:
+        sure = []
+        while mark := _MARKS.search(self._held):
+            sure.append(self._taken(mark.start()))
+            line_ended = ended or "\n" in self._held
+            marked = None if self._before.isalnum() else _MARKED.match(self._held)
+            if marked and (line_ended or marked.end() < len(self._held)):  # else a word may follow the closing mark
+                inner = next(group for group in marked.group(2, 4, 6) if group is not None)
+                self._taken(marked.end())
+                self._before = inner[-1]
+                sure.append(inner)
+            elif line_ended or self._opens_nothing():
+                sure.append(self._taken(mark.end() - mark.start()))
+            else:
+                return "".join(sure)
+        sure.append(self._taken(len(self._held)))
+        return "".join(sure)
+
+    def _opens_nothing(self) -> bool:
+        """Whether the mark at the start of the held text cannot open: a space follows it or a word goes before it."""
+        after = self._held.lstrip(self._held[0])
+        return bool(after) and (after[0].isspace() or self._before.isalnum())
+
+    def _taken(self, length: int) -> str:
+        text, self._held = self._held[:length], self._held[length:]
+        self._before = text[-1:] or self._before
+        return text
 
 
 def _partial_tag_length(text: str, tag: str) -> int:

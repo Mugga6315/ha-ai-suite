@@ -152,6 +152,12 @@ class EmbyClient:
             return 0
         return data.get("TotalRecordCount", len(data.get("Items", [])))
 
+    async def async_genres(self, item_type: str) -> list[str]:
+        """The names of the library's genres, in the language its metadata has."""
+        data = await self._get("/Genres", self._library_params(item_type, ""))
+        items = data.get("Items", []) if isinstance(data, dict) else []
+        return [name for item in items if (name := item.get("Name"))]
+
     async def async_search(
         self, query: str, item_type: str, genre: str, limit: int, status: str = "all"
     ) -> tuple[list[dict], int]:
@@ -212,15 +218,15 @@ class EmbyClient:
         items = data.get("Items", []) if isinstance(data, dict) else []
         return items[0].get("Id") if items else None
 
-    async def async_next_up(self, series: str) -> list[dict]:
-        """Next unwatched episodes — for one series if given, else across all."""
+    async def async_next_up(self, series: str) -> list[dict] | None:
+        """Next unwatched episodes — for one series if given, else across all; None when the series is not there."""
         # Emby 4.6 merged next-up into continue watching: without LegacyNextUp a query over all series is empty.
         # Jellyfin ignores the flag.
         params = {"UserId": await self.async_user_id(), "Limit": SEARCH_LIMIT, "LegacyNextUp": "true"}
         if series:
             series_id = await self._find_series_id(series)
             if not series_id:
-                return []
+                return None
             params["SeriesId"] = series_id
         data = await self._get("/Shows/NextUp", params)
         return data.get("Items", []) if isinstance(data, dict) else []
@@ -482,9 +488,19 @@ async def count_emby(_hass: HomeAssistant, emby: Emby, args: ToolArgs, _context:
     genre = args.get("genre", "")
     try:
         count = await emby.client.async_count(item_type, genre)
+        if not count and genre:
+            await _check_genre(emby.client, "count_emby", item_type, genre)
     except EMBY_ERRORS as err:
         raise _failed("count_emby", f"Cannot reach Emby: {type(err).__name__}: {err}") from err
     return f"{count} {_scope(item_type, genre)} in the Emby library."
+
+
+async def _check_genre(client: EmbyClient, tool: str, item_type: str, genre: str) -> None:
+    """ToolError when the library has no such genre: it may have it in another language, so none found means nothing."""
+    genres = await client.async_genres(item_type)
+    asked = {name.strip().lower() for name in genre.split("|")}  # as Emby takes several
+    if asked.isdisjoint(name.lower() for name in genres):
+        raise _failed(tool, f"The Emby library has no genre '{genre}'. Its genres: {', '.join(genres) or 'none'}.")
 
 
 async def search_emby(_hass: HomeAssistant, emby: Emby, args: ToolArgs, _context: llm.LLMContext) -> str:
@@ -495,6 +511,8 @@ async def search_emby(_hass: HomeAssistant, emby: Emby, args: ToolArgs, _context
     limit = FULL_LIMIT if args.get("full") else SEARCH_LIMIT
     try:
         items, total = await emby.client.async_search(query, item_type, genre, limit, args.get("status", "all"))
+        if not items and genre:
+            await _check_genre(emby.client, "search_emby", item_type, genre)
     except aiohttp.ClientResponseError as err:
         raise _failed("search_emby", f"Emby returned HTTP {err.status}") from err
     except EMBY_ERRORS as err:
@@ -602,6 +620,8 @@ async def next_up_emby(_hass: HomeAssistant, emby: Emby, args: ToolArgs, _contex
         raise _failed("next_up_emby", f"Emby returned HTTP {err.status}") from err
     except EMBY_ERRORS as err:
         raise _failed("next_up_emby", f"{type(err).__name__}: {err}") from err
+    if items is None:
+        raise _failed("next_up_emby", f"There is no series '{series}' in the Emby library.")
     if not items:
         where = f" for '{series}'" if series else ""
         return f"No next-up episodes{where}."

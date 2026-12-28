@@ -27,7 +27,8 @@ from .const import (
     LOGGER,
     SELF_IMPROVE_EFFORTS,
 )
-from .store import Store, strip_bullet_prefix, word_in
+from .note_text import strip_bullet_prefix
+from .store import Store, word_in
 
 MAX_DELETE_LINES = 100
 MAX_RULE_MOVES = 5
@@ -36,15 +37,36 @@ MAX_RULE_MOVES = 5
 LLM_TIMEOUT_SECONDS = 600
 
 
-def _fact_is_in_wiki(fact: str, wiki_text: str) -> bool:
-    """Is this fact present in the wiki? Word containment, not substring."""
-    fact = strip_bullet_prefix(fact).lower()
-    words = {w for w in re.findall(r"\w+", fact) if len(w) > 3}
+def _is_in_wiki(text: str, wiki_text: str) -> bool:
+    """Is this text's content in the wiki? Word containment, not substring."""
+    text = strip_bullet_prefix(text).lower()
+    words = {w for w in re.findall(r"\w+", text) if len(w) > 3}
     if not words:  # too short to have distinctive words - fall back to substring
-        return fact in wiki_text
+        return text in wiki_text
     # Whole words: a word must not be met by a longer word on an unrelated page. Stricter refuses a clear rather
     # than wrongly allowing it, the safe direction for this gate.
     return all(word_in(w, wiki_text) for w in words)
+
+
+def _numbers_are_in_wiki(bullet: str, wiki_text: str) -> bool:
+    """Are the bullet's numbers and codes in the wiki? They are its facts, and no rewording changes them."""
+    return all(word_in(w, wiki_text) for w in re.findall(r"\w*\d\w*", strip_bullet_prefix(bullet).lower()))
+
+
+def _merged_bullets(memory: str, containing: str, wiki_text: str) -> tuple[list[str], bool]:
+    """The bullets with this snippet that the wiki holds, and whether these are all of them (none at all: no).
+
+    A snippet that fits several bullets does not say which one was merged: each must be in the wiki as a whole.
+    """
+    bullets = [
+        line for line in memory.splitlines() if line.lstrip().startswith("- ") and containing.lower() in line.lower()
+    ]
+    merged = [
+        bullet for bullet in bullets
+        if _is_in_wiki(containing if len(bullets) == 1 else bullet, wiki_text)
+        and _numbers_are_in_wiki(bullet, wiki_text)
+    ]
+    return merged, bool(bullets) and len(merged) == len(bullets)
 
 
 _SYSTEM = "You are a JSON-producing consolidation agent. Return ONLY valid JSON, no markdown fences."
@@ -71,13 +93,11 @@ class Consolidator:
             LOGGER.info("Consolidator: already running, skipping")
             return "Consolidation already running."
 
-        # The store lock is held for the whole run, the LLM call included (up to LLM_TIMEOUT_SECONDS): a voice
-        # add_memory queues behind it
-        async with self._running, self._store.async_locked():
+        async with self._running:
             return await self._async_run_impl()
 
     async def _async_run_impl(self) -> str:
-        """Inner implementation of async_run (caller holds store lock)."""
+        """Inner implementation of async_run (caller holds the running lock)."""
         memories = await self._store.async_read_all_memories()
         rules = await self._store.async_read_rules()
         if not memories and not rules:
@@ -128,6 +148,16 @@ class Consolidator:
         if len(rules_to_move) > MAX_RULE_MOVES:
             raise RunFailed(f"the plan moves {len(rules_to_move)} rules, at most {MAX_RULE_MOVES} are allowed")
 
+        # Only now: a voice turn that remembers something must not wait for the model. What it stored meanwhile is not
+        # in `memories`, so no clear touches it.
+        async with self._store.async_locked():
+            return await self._apply(memories, wiki_updates, memories_to_clear, rules_to_move, lint_findings)
+
+    async def _apply(
+        self, memories: dict[str, str], wiki_updates: list[dict], memories_to_clear: list[dict],
+        rules_to_move: list[dict], lint_findings: list[str],
+    ) -> str:
+        """Write the checked plan; the caller holds the store's lock. `memories`: as the model was shown them."""
         # Write wiki pages first so clears are validated against the wiki on disk
         written, cleared = [], []
         for update in wiki_updates:
@@ -141,34 +171,34 @@ class Consolidator:
         # gating on this run's writes alone would strand those bullets in memories/ forever.
         wiki_now = await self._store.async_read_all_wiki()
         all_wiki_content = " ".join(wiki_now.values()).lower()
+        merged: dict[str, set[str]] = {}  # path -> the bullets to clear
         skipped_clears = []
-        valid_clears = []
         for item in memories_to_clear:
-            if _fact_is_in_wiki(item["containing"], all_wiki_content):
-                valid_clears.append(item)
-            else:
+            path, containing = item["path"], item["containing"]
+            done, all_merged = _merged_bullets(memories.get(path, ""), containing, all_wiki_content)
+            if done:
+                merged.setdefault(path, set()).update(done)
+                cleared.append(f"{path} ({containing})")
+            if not all_merged:
                 skipped_clears.append(item)
-        memories_to_clear = valid_clears
-
-        path_containings: dict[str, list[str]] = {}
-        for item in memories_to_clear:
-            path_containings.setdefault(item["path"], []).append(item["containing"])
-        total_lines = sum(
-            _count_matched_bullets(memories.get(path, ""), containings)
-            for path, containings in path_containings.items()
-        )
+        total_lines = sum(map(len, merged.values()))
         if total_lines > MAX_DELETE_LINES:
             raise RunFailed(f"the plan clears {total_lines} lines, at most {MAX_DELETE_LINES} are allowed")
 
-        for item in memories_to_clear:
+        for path, lines in merged.items():
             try:
-                await self._store.async_clear_memory(item["path"], item["containing"])
-                cleared.append(f"{item['path']} ({item['containing']})")
+                await self._store.async_clear_bullets(path, lines)
             except ValueError as e:
                 LOGGER.warning("Consolidator: %s, skipping", e)
 
+        # The decision agent knows the household's names for rooms and devices from rules.md alone.
+        compiled, _ = await self._store.async_read_compiled_rules()
+        names = [rule["text"].lower() for rule in compiled if rule.get("names")]
         moved = []
         for item in rules_to_move:
+            if any(item["containing"].lower() in name for name in names):
+                LOGGER.info("Consolidator: %s names a room or device, it stays a rule", item["containing"])
+                continue
             try:
                 slug = await self._store.async_move_rule(
                     item["containing"], item["to_topic"]
@@ -242,16 +272,6 @@ def _log_entry(
     return "\n".join(lines) or "No changes."
 
 
-def _count_matched_bullets(text: str, containings: list[str]) -> int:
-    count = 0
-    for line in text.splitlines():
-        if line.lstrip().startswith("- "):
-            line_lower = line.lower()
-            if any(c.lower() in line_lower for c in containings):
-                count += 1
-    return count
-
-
 # The model is Memory's background model, so this subentry only carries the schedule and the effort.
 
 
@@ -323,13 +343,17 @@ You receive all memory files (memories/*.md) and all existing wiki pages
 has searched anything. That budget is small and it is the most expensive space in
 the store, so only one kind of entry belongs there:
 
-**A rule is an instruction about how the assistant should answer or behave.**
-It is something the assistant itself can carry out while replying.
+**A rule is an instruction about how the assistant should answer or behave, or
+says how to understand a request:** the household's own name for a room or a
+device, what a phrase means, a limit or a condition for what is switched.
 
 - "give times in 24-hour format"
 - "for temperatures give whole degrees, no decimals"
 - "for energy production use sensor.energy_1, not the template sensor"
 - "when asked about energy, always call GetDateTime first"
+- "the guest room is called studio"
+- "'movie time' means dim the living room light"
+- "never heat the bedroom above 20 degrees"
 
 **Everything else is a fact**, even when it sounds like a standing arrangement.
 If a *human* is the one who has to act, or if it is something true about the
@@ -341,9 +365,9 @@ belongs in a normal topic where search will find it when it is relevant:
 - "the boiler is serviced every October" -> fact.
 - "the wifi password is banana123" -> fact.
 
-The test, in one line: *if the assistant did nothing differently when replying,
-would this entry be pointless?* If yes it is a rule. If the entry describes the
-world rather than the reply, it is a fact.
+The test, in one line: *would the assistant understand or carry out a request
+differently because of this entry?* If yes it is a rule. If it only
+holds something to look up when someone asks, it is a fact.
 
 The assistant files these itself while talking to the user, and it gets this
 wrong: anything phrased as "always" or "every Tuesday" tends to land in rules.

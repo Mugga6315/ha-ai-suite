@@ -7,8 +7,20 @@ from typing import Any
 from .decision import RoomGroup, Target
 
 
+@dataclass(frozen=True, slots=True)
+class StateQuestion:
+    """A request the decider is sure asks for a current state, whichever device it means."""
+
+    room: str | None = None  # the room it is sure of
+
+
 class HandOff(Exception):
     """The decision path declines; the request goes to the fallback agent. The message says why."""
+
+    def __init__(self, reason: str, state_question: StateQuestion | None = None) -> None:
+        """`state_question`: set when the request asks for a current state."""
+        super().__init__(reason)
+        self.state_question = state_question
 
 
 @dataclass(slots=True)

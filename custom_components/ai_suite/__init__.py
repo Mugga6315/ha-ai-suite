@@ -25,6 +25,8 @@ from .brain.setup import Brain, async_setup_brain
 from .const import CONF_LLM_URL, DOMAIN
 from .home_check import async_forget_home_check, async_setup_home_check
 from .monitor.setup import Monitor, async_setup_monitor
+from .own_tools import carry_over_ticks
+from .rules_page import async_setup_page
 from .servers import ServerError, list_models
 from .services import async_setup_services
 from .tools.api import async_setup_tools
@@ -52,11 +54,12 @@ type AiSuiteConfigEntry = ConfigEntry[RuntimeData]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the actions and load the home's timers and commands, whether or not an entry is loaded.
+    """Register the actions and the page's commands, and load the home's timers and commands, loaded entry or not.
 
     The schedule runs without one: a timer rings while the entry waits for its LLM server.
     """
     async_setup_services(hass)
+    await async_setup_page(hass)
     await async_setup_schedule(hass)
     return True
 
@@ -81,7 +84,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AiSuiteConfigEntry) -> b
     brain = await async_setup_brain(hass, entry)
     # With memory up, a tool call the model got wrong goes into its failure log; offline or without Memory, it does not.
     online = brain is not None and isinstance(brain.api, BrainAPI)
-    async_setup_tools(hass, entry, brain.store.async_record_failure if brain is not None and online else None)
+    async_setup_tools(hass, entry, brain.store.failures.async_record if brain is not None and online else None)
     schedule = hass.data[DATA_SCHEDULE]
     entry.runtime_data = RuntimeData(
         llm=client, schedule=schedule, brain=brain, monitor=await async_setup_monitor(hass, entry)
@@ -90,6 +93,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: AiSuiteConfigEntry) -> b
     async_setup_home_check(hass, entry)
     # Any change to the servers, the subentries or the options reloads the entry.
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: AiSuiteConfigEntry) -> bool:
+    """Bring an entry of an earlier version up to date; False for one of a later major version."""
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        carry_over_ticks(hass, entry)
+        hass.config_entries.async_update_entry(entry, minor_version=2)
     return True
 
 

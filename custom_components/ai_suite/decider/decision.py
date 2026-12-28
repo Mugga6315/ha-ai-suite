@@ -5,10 +5,13 @@ from dataclasses import dataclass, field
 from functools import partial
 import re
 
-from ..languages import LANGUAGES, alternatives, language_of_tag, merged
+from ..languages import LANGUAGES, alternatives, language_of_tag, merged, pattern
 from ..languages.words import Language
 
 NO_AREA_LABEL = "no room"  # a device label's area part for a device without one
+
+
+COLOUR, SPEED = "colour", "speed"  # what only some lights and fans can
 
 
 @dataclass(slots=True)
@@ -22,6 +25,7 @@ class Candidate:
     aliases: tuple[str, ...] = ()  # HA entity aliases (often the German names)
     # A media player that plays now; not part of what the device is (a follow-up still finds it when it stopped).
     playing: bool = field(default=False, compare=False)
+    abilities: frozenset[str] = field(default=frozenset(), compare=False)  # COLOUR, SPEED
 
 
 @dataclass(slots=True, frozen=True)
@@ -87,6 +91,10 @@ MAX_ONE_ROUND = 16
 
 # Words that carry no target information; without them every "the"/"die" would match everything.
 STOPWORDS = merged(lambda language: language.stopwords)
+# The time a question asks about. A name may hold such a word too, which says nothing about what the device measures.
+_ASKED_TIME = pattern(
+    lambda language: f"{language.days.today}|{language.days.yesterday}|{language.reads.now}|{language.reads.so_far}"
+)
 
 
 def tokens(text: str) -> list[str]:
@@ -99,6 +107,11 @@ def words(text: str) -> set[str]:
     return set(tokens(text))
 
 
+def without_time(text: str) -> str:
+    """The text without its words for the time asked about."""
+    return _ASKED_TIME.sub(" ", text)
+
+
 def known_text(c: Candidate, area_aliases: dict[str, list[str]]) -> str:
     """Everything a request may call the candidate: name, area, area aliases, entity aliases."""
     return " ".join([c.name, c.area or "", *area_aliases.get(c.area or "", []), *c.aliases])
@@ -109,9 +122,10 @@ def narrow(
 ) -> list[Candidate]:
     """The candidates sharing the most words with the request (name, area, area aliases, entity aliases).
 
-    At most `limit` but for a tie group; with no shared word at all, all candidates come back unchanged.
+    At most `limit` but for a tie group; with no shared word at all, all candidates come back unchanged. A word for the
+    time asked about does not count: alone, it would drop every device without it in its name.
     """
-    asked = words(text)
+    asked = words(without_time(text))
 
     def overlap(c: Candidate) -> int:
         return len(asked & words(known_text(c, area_aliases)))

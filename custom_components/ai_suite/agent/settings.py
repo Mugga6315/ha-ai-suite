@@ -8,6 +8,7 @@ from homeassistant.const import CONF_LLM_HASS_API, CONF_MODEL, CONF_PROMPT
 
 from ..const import CONF_REPLY_CHECK, DEFAULT_REPLY_CHECK
 
+CONF_OWN_TOOLS = "own_tools"  # what the agent uses of AI Suite's own: Memory and the tool sets, by subentry type
 CONF_TEMPERATURE = "temperature"
 CONF_THINKING = "thinking"  # "on", "off", or absent: the server's default (no chat_template_kwargs sent)
 CONF_REASONING_EFFORT = "reasoning_effort"  # absent: none sent
@@ -29,7 +30,7 @@ class LoopSettings:
     """How the agent loop calls the text model."""
     model: str
     prompt: str | None
-    llm_apis: tuple[str, ...]
+    llm_apis: tuple[str, ...]  # of other integrations
     temperature: float | None
     thinking: str | None
     reasoning_effort: str | None
@@ -37,6 +38,7 @@ class LoopSettings:
     strip_emojis: bool
     parallel_tool_calls: bool
     max_history: int | None
+    own_tools: tuple[str, ...] = ()
     hidden_tools: tuple[str, ...] = ()
     send_reasoning: bool = True
     reply_check: bool = DEFAULT_REPLY_CHECK
@@ -64,6 +66,7 @@ class LoopSettings:
             strip_emojis=data.get(CONF_STRIP_EMOJIS, False),
             parallel_tool_calls=data.get(CONF_PARALLEL_TOOL_CALLS, True),
             max_history=None if history is None else int(history),
+            own_tools=tuple(data.get(CONF_OWN_TOOLS) or ()),
             hidden_tools=tuple(data.get(CONF_HIDDEN_TOOLS) or ()),
             send_reasoning=data.get(CONF_SEND_REASONING, True),
             reply_check=data.get(CONF_REPLY_CHECK, DEFAULT_REPLY_CHECK),

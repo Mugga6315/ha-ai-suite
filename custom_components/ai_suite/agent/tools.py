@@ -13,8 +13,13 @@ from typing import TYPE_CHECKING, Any
 import probatio
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import intent, llm
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import (
+    area_registry as ar,
+    entity_registry as er,
+    intent,
+    llm,
+)
 from homeassistant.util import dt as dt_util, slugify
 from homeassistant.util.json import JsonObjectType
 
@@ -31,6 +36,10 @@ _LOGGER = logging.getLogger(__name__)
 # What a plain name holds: a model's tool-call parser may read anything else as an operator.
 _NOT_IN_A_NAME = re.compile(r"[^A-Za-z0-9_]")
 
+# The arguments of HA's tools that name an entity or an area, and how HA's prompt joins the names of one.
+_TARGET_NAMES = frozenset({"name", "area", "player_name", "player_area"})
+_NAMES_JOINED = ", "
+
 # Where one of AI Suite's tools does a Home Assistant tool's job better, the agent has only ours. Only HA's own tools
 # are replaced: which tools of other integrations an agent uses is the user's choice (its APIs and "Tools left out").
 REPLACES = {
@@ -46,6 +55,14 @@ HA_TIMER_TOOLS = frozenset({
 })
 # HA may go on in the same line ("It can still run a command later with ..."), so the line goes by its start.
 NO_TIMERS_LINE = "This device is not able to start timers."
+# HA's line on a voice satellite speaks of commands only, so a question about "here" needs a line of its own.
+SATELLITE_LINE = "You are in area "
+# HA's list of the exposed devices: YAML, a device in no room has no "areas" line.
+DEVICE_LIST = "Static Context:"
+_DEVICE = re.compile(r"^- names:.*(?:\n  .*)*", re.MULTILINE)
+NO_ROOM_LINE = "\n  areas: none"
+SATELLITE_QUESTIONS = (" A question about 'here' is about this area too: if the area has no sensor or device for it, say "
+                       "so, and give another area's value only together with that area's name.")
 
 
 class AgentAPI(llm.API):
@@ -55,7 +72,7 @@ class AgentAPI(llm.API):
         self,
         hass: HomeAssistant,
         agent_id: str,
-        sources: Iterable[str],
+        sources: Iterable[llm.API],
         hidden: Iterable[str] = (),
         schedule: Schedule | None = None,
     ) -> None:
@@ -67,9 +84,11 @@ class AgentAPI(llm.API):
 
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
         """The merged tools and prompts for this request."""
-        instances = [await llm.async_get_api(self.hass, api_id, llm_context) for api_id in self._sources]
+        instances = [instance for source in self._sources
+                     if (instance := await self._instance(source, llm_context)) is not None]
         visible = [tool for tool in visible_tools(instances) if tool.name not in self._hidden]
-        prompt = "\n\n".join(instance.api_prompt for instance in instances if instance.api_prompt)
+        prompt = "\n\n".join(_with_missing_rooms(_with_satellite_questions(instance.api_prompt))
+                             for instance in instances if instance.api_prompt)
         tools: list[llm.Tool] = list(visible)
         if self._schedule is not None:
             visible = [tool for tool in visible if plain_name(tool.tool.name) not in HA_TIMER_TOOLS]
@@ -82,6 +101,30 @@ class AgentAPI(llm.API):
             tools=tools,
             custom_serializer=_merged_serializer(instances),
         )
+
+    async def _instance(self, source: llm.API, llm_context: llm.LLMContext) -> llm.APIInstance | None:
+        """The API for this request; None when it is for administrators and the request comes from no administrator.
+
+        A voice satellite's requests have no user: the agent answers them with its other tools.
+        """
+        try:
+            return await llm.async_get_authorized_api_instance(source, llm_context)
+        except Unauthorized:
+            _LOGGER.info("%s is for administrators only, its tools are left out of this conversation", source.id)
+            return None
+
+
+def _with_satellite_questions(prompt: str) -> str:
+    """HA's prompt, its line about the satellite's area saying what a question about "here" means."""
+    return "\n".join(line + SATELLITE_QUESTIONS if line.startswith(SATELLITE_LINE) else line
+                     for line in prompt.split("\n"))
+
+
+def _with_missing_rooms(prompt: str) -> str:
+    """HA's prompt, its list of devices naming those in no room, which a model else puts in the room asked about."""
+    listed, marker, devices = prompt.partition(DEVICE_LIST)
+    return listed + marker + _DEVICE.sub(lambda device: device[0] + ("" if "\n  areas:" in device[0] else NO_ROOM_LINE),
+                                         devices)
 
 
 def _date_line(tools: list[llm.Tool]) -> str:
@@ -144,8 +187,8 @@ class WrappedTool(llm.Tool):
         # A model repeats a failed call unchanged: the repeat gets the first error as it was, without a slow tool's wait.
         if (earlier := self._failed.get(signature)) is not None:
             raise earlier
-        own_input = llm.ToolInput(tool_name=self.tool.name, id=tool_input.id,
-                                  tool_args=lists_unquoted(self.tool.parameters, tool_input.tool_args))
+        args = one_name_each(hass, lists_unquoted(self.tool.parameters, tool_input.tool_args))
+        own_input = llm.ToolInput(tool_name=self.tool.name, id=tool_input.id, tool_args=args)
         try:
             return await self.tool.async_call(hass, own_input, llm_context)
         except (HomeAssistantError, probatio.Invalid) as err:
@@ -186,6 +229,24 @@ def forget_failed_calls(instance: llm.APIInstance) -> None:
 
 def _signature(name: str, args: Mapping[str, Any]) -> str:
     return f"{name} {json.dumps(args, sort_keys=True, default=str)}"
+
+
+def one_name_each(hass: HomeAssistant, args: Mapping[str, Any]) -> dict[str, Any]:
+    """The arguments, a target given by all its names at once passed by the first of them.
+
+    HA's prompt lists an entity or area as "Name, Alias", models copy that whole, and HA's tools match one name only.
+    """
+    return {key: _first_name(hass, value) if key in _TARGET_NAMES and isinstance(value, str) else value
+            for key, value in args.items()}
+
+
+def _first_name(hass: HomeAssistant, value: str) -> str:
+    if _NAMES_JOINED not in value:
+        return value
+    entries = er.async_get(hass).entities.values()
+    names = [er.async_get_entity_aliases(hass, entry) for entry in entries if len(entry.aliases) > 1]
+    names += [[area.name, *sorted(area.aliases)] for area in ar.async_get(hass).async_list_areas() if area.aliases]
+    return next((given[0] for given in names if _NAMES_JOINED.join(given) == value.strip()), value)
 
 
 def lists_unquoted(parameters: Callable[[Any], Any], args: Mapping[str, Any]) -> dict[str, Any]:

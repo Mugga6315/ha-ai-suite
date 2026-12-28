@@ -5,7 +5,7 @@ import re
 from typing import NamedTuple
 
 from ..languages import alternatives, merged, pattern
-from .decision import Candidate, words
+from .decision import Candidate, without_time, words
 from .rooms import names_a_room
 
 # No word boundary: a compound holds its light word anywhere.
@@ -21,11 +21,18 @@ _NOT_A_KIND = merged(lambda language: language.lights.not_a_kind)
 
 def names(device: Candidate, text: str) -> bool:
     """Whether the text names `device` by its name or an alias."""
-    return any(_says(name, text) for name in (device.name, *device.aliases))
+    return any(says(name, text) for name in (device.name, *device.aliases))
 
 
-def _says(name: str, text: str) -> bool:
+def says(name: str, text: str) -> bool:
+    """Whether the text says the name as whole words."""
     return re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE) is not None
+
+
+def shares_a_word(device: Candidate, text: str) -> bool:
+    """Whether the text says a word of the device's name or aliases that is no word of its room."""
+    own = words(" ".join((device.name, *device.aliases))) - words(device.area or "")
+    return _shared({_NameWord(word) for word in own}, text, set()) > 0
 
 
 def named_only_by(device: Candidate, devices: dict[str, Candidate], text: str) -> bool:
@@ -68,6 +75,13 @@ def names_a_light_kind(text: str, devices: dict[str, Candidate]) -> bool:
     return False
 
 
+def says_only_light(text: str, devices: dict[str, Candidate]) -> bool:
+    """Whether the text asks for light as such: it names no light and no kind of light."""
+    return (LIGHT_WORDS.search(text) is not None
+            and not any(names(d, text) for d in devices.values() if d.domain == "light")
+            and not names_a_light_kind(text, devices))
+
+
 def _a_room_word(word: str, rooms: set[str]) -> bool:
     return word in rooms or names_a_room(word, {})
 
@@ -96,7 +110,8 @@ def named_best_by(device: Candidate, kind: list[Candidate], text: str) -> bool:
     first_parts = _first_parts_said(kind, text)
     shared = {d.entity_id: _shared(_name_words(d), text, first_parts) for d in kind}
     best = max(shared.values())
-    return best > 0 and shared[device.entity_id] == best and sum(n == best for n in shared.values()) == 1
+    named = _shared(_name_words(device), without_time(text), first_parts) > 0
+    return named and shared[device.entity_id] == best and sum(n == best for n in shared.values()) == 1
 
 
 def _full_name_said(device: Candidate, kind: list[Candidate], text: str) -> bool:
@@ -107,7 +122,7 @@ def _full_name_said(device: Candidate, kind: list[Candidate], text: str) -> bool
     others = [d for d in kind if d.domain == "light" and d.entity_id != device.entity_id]
     longer = [name for d in others for name in _full_names_said(d, text, rooms)]
     return any(
-        not any(len(other) > len(name) and _says(name, other) for other in longer)
+        not any(len(other) > len(name) and says(name, other) for other in longer)
         for name in _full_names_said(device, text, rooms)
     )
 
@@ -115,7 +130,7 @@ def _full_name_said(device: Candidate, kind: list[Candidate], text: str) -> bool
 def _full_names_said(device: Candidate, text: str, rooms: set[str]) -> list[str]:
     """The device's full names the text says; none of light words only (aliases excepted) or room words only."""
     full_names = [*([] if _light_words_only(device.name) else [device.name]), *device.aliases]
-    return [name for name in full_names if not words(name) <= rooms and _says(name, text)]
+    return [name for name in full_names if not words(name) <= rooms and says(name, text)]
 
 
 def _area_words(kind: list[Candidate]) -> set[str]:

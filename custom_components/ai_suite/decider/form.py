@@ -1,10 +1,11 @@
 """The form flow: a model fills a fixed form (action, room, device, value), code checks it and builds the HA intent."""
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import re
 from typing import Any
 
-from ..languages import LANGUAGE_NAMES, LANGUAGES, pattern
+from ..languages import LANGUAGE_NAMES, LANGUAGES, alternatives, language_said, pattern
 from ..monitor import recorder
 from .api import DecisionClient, DecisionError
 from .calendar import CALENDAR, CALENDAR_DESCRIPTION
@@ -16,6 +17,7 @@ from .changes import (
     OPENING_CHANGES,
     can_make,
 )
+from .covers import SHADES, is_a_shade
 from .decision import (
     Candidate,
     labelled,
@@ -30,18 +32,29 @@ from .decision import (
     with_device,
     with_rules,
 )
-from .domains import CHANGE_DOMAINS, READABLE, SWITCHED
+from .directions import SOUND_ACTIONS, direction_said, says_a_direction, without
+from .domains import CHANGE_DOMAINS, READABLE, SHADING, SWITCHED
+from .follow_up import asks_for_the_light, names_a_topic
 from .forecast import FORECAST, FORECAST_DESCRIPTION
-from .levels import DOWN, UP, level_stated, stated_level, step_of
+from .levels import DOWN, UP, level_stated, says_partly, stated_level, step_of
 from .lists import LIST_ACTIONS, LIST_STEP
 from .locks import lock_direction
 from .media import LOOKUP_TYPES, Media, kind_question, named_in
 from .memory import REMEMBER, REMEMBER_DESCRIPTION
-from .naming import LIGHT_WORDS, is_a_light, named_only_by, names
+from .naming import (
+    LIGHT_WORDS,
+    is_a_light,
+    named_only_by,
+    names,
+    says_only_light,
+    shares_a_word,
+)
+from .orders import asks_for_a_state, clauses, orders
 from .past import PAST, PAST_DESCRIPTION, STATISTIC_QUESTION
-from .rooms import names_a_room
+from .quantities import measures, quantity_in
+from .rooms import names_a_room, names_another_room, without_rooms
 from .timer import TIMER, TIMER_DESCRIPTION
-from .turn import HandOff
+from .turn import HandOff, StateQuestion
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,13 +145,25 @@ LATER_QUESTION = {
                    "scheduled",
     },
 }
+# The other questions pick what to do and cannot say that it was called off; a split drops the words that do.
+STANDS, TAKEN_BACK = "no", "yes"
+TAKEN_BACK_QUESTION = {
+    "type": "choice",
+    "instructions": "What comes after the request in the user's message?",
+    "criteria": {
+        STANDS: "nothing, another request, a reason or thanks",
+        TAKEN_BACK: "words that cancel, correct or hold back the request",
+    },
+}
+# Not the agent's threshold: the decider leans to "yes" for a request of a few words.
+_TAKEN_BACK_BAR = 0.7
 NO_ACTION = "none"
 NO_DEVICE = "none"
 NO_ROOM = "not mentioned"
 OTHER_ROOM = "another room"
 
-# A light request for a room that names no light means every light there, as in HA's own sentences; the form's one
-# device would leave the other lights on. Code acts on the room only for these actions.
+# Only these act on a whole room: a light request that names no light means every light there, as in HA's own sentences.
+# The decider is asked only where the words leave it open.
 ROOM_ACTIONS = frozenset({"turn_on", "turn_off", "set_brightness"})
 ALL_LIGHTS = "all"
 SCOPE_QUESTION = {"type": "choice", "instructions": "Does the user mean one particular light, or all lights in the room?",
@@ -175,6 +200,8 @@ _HALF = pattern(lambda language: language.requests.half)
 # A request to stop is a stop: a decider may answer "close" for it with high confidence, which
 # no threshold catches.
 STOP_WORDS = pattern(lambda language: language.requests.stop)
+_HALF_WAY = 50
+_JOINED = re.compile(rf"\b{alternatives(lambda language: language.timers.joins)}\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,9 +218,12 @@ class Form:
     change: str | None = None  # which change of a device is asked, for the changed action (changes.py)
     action_from_rule: bool = False  # a household rule set the action (household.follow): it counts as the lock words
     room_named: bool = False  # a room word in the request or the user's turn before; else the room is a guess
+    room_said: bool = False  # a room word in the request itself
+    topic_said: bool = False  # the request names something besides a room
     room_clear: bool = False  # the decider's room answer clears the run-off bar
     step: int = 0  # levels.UP or DOWN: the value is an amount to change the level by; 0: the value is the level
     follows: bool = False  # the device is the previous turn's, for a request that names nothing (follow_up.py)
+    taken_back: bool = False  # the message may cancel or correct what it asks for
 
     @property
     def names_room(self) -> bool:
@@ -203,6 +233,13 @@ class Form:
         """
         return self.follows or (self.room != NO_ROOM and self.room_named)
 
+    @property
+    def state_question(self) -> StateQuestion | None:
+        """What the decider is sure of when the request asks for a current state; None for any other."""
+        if self.action != READ:
+            return None
+        return StateQuestion(None if self.room in (NO_ROOM, OTHER_ROOM) else self.room)
+
 
 def devices_for_form(entities: list[Candidate]) -> dict[str, Candidate]:
     """The devices the form may name, by their unique label "Name (domain, measures, area)", in entity id order."""
@@ -210,53 +247,43 @@ def devices_for_form(entities: list[Candidate]) -> dict[str, Candidate]:
     return labelled(sorted((e for e in entities if e.domain in CONTROLLABLE | READABLE), key=lambda e: e.entity_id))
 
 
-def reply_language(code: str, p: float, threshold: float, pipeline_language: str) -> str | None:
-    """The reply's language code (languages.LANGUAGE_NAMES): the decider's when it is sure, else the pipeline's.
+def reply_language(text: str, code: str, p: float, threshold: float, pipeline_language: str) -> str | None:
+    """The reply's language code (languages.LANGUAGE_NAMES): that all the request's words tell, else the decider's.
 
-    None for another language: the answer LLM replies in the user's.
+    The pipeline's when neither tells. None for another language: the answer LLM replies in the user's.
     """
-    chosen = code if _passes("q", p, threshold) else pipeline_language.split("-", maxsplit=1)[0].lower()
+    sure = _passes("q", p, threshold)
+    # A name in another language, or the turn before in one, takes the decider with it, also at high confidence.
+    pipeline = pipeline_language.split("-", maxsplit=1)[0].lower()
+    # A single word may be said in several languages: it needs one of the others to agree.
+    if code in LANGUAGE_NAMES and (said := language_said(text)) and (len(text.split()) > 1 or said in (code, pipeline)):
+        return said
+    chosen = code if sure else pipeline
     return chosen if chosen in LANGUAGE_NAMES else None
 
 
-async def decider_form(
-    client: DecisionClient,
-    state: str,
-    text: str,
-    devices: dict[str, Candidate],
-    areas: dict[str, list[str]],
-    threshold: float,
-    language: asyncio.Task[str | None],
-    rules: str | None = None,
-    last_device: str | None = None,
-) -> Form:
-    """The form answered by a decision model in steps of narrow choice questions.
+@dataclass(frozen=True, slots=True)
+class Request:
+    """One request as the decision model is asked about it, and the home it is for."""
 
-    HandOff for an answer below `threshold`. `language`: the reply language the decider names, awaited only for an
-    unsure room. `rules`: the household's rules, shown only to the media type question. `last_device`: the label of
-    the previous turn's device when the request only continues that turn: the form is a command for that device
-    when the decider is sure of an action the device can do, else the form of any other request.
-    """
-    if last_device is not None and (follow_up := await _follow_up_form(
-        client, state, text, devices, last_device, threshold
-    )) is not None:
+    state: str  # what the decider reads: the text with the turn before (state_text)
+    text: str
+    devices: dict[str, Candidate]
+    areas: dict[str, list[str]]
+    threshold: float
+    language: asyncio.Task[str | None]  # the reply language the decider names
+    rules: str | None = None  # the household's, shown only to the media type question
+    last_device: str | None = None  # the label of the previous turn's device, when the request only continues that turn
+
+
+async def decider_form(client: DecisionClient, request: Request) -> Form:
+    """The form answered by a decision model in steps of narrow choice questions; HandOff for an unsure answer."""
+    text, devices, areas, threshold = request.text, request.devices, request.areas, request.threshold
+    if request.last_device is not None and (
+        follow_up := await _follow_up_form(client, request, request.last_device)
+    ) is not None:
         return follow_up
-    first = {
-        "route": {"type": "choice", "instructions": "What does the user want?", "criteria": ROUTES},
-        "room": {"type": "choice", "instructions": "Which room does the user name?", "criteria": _room_menu(areas)},
-    }
-    latest = state_text(text)
-    about_the_latest = {"requests": REQUESTS_QUESTION, "later": LATER_QUESTION}
-    if latest == state:
-        answers = await _ask(client, state, about_the_latest | first)
-        later = [answers]
-    else:
-        # A follow-up's time may be in the turn before.
-        asked, on_latest = await asyncio.gather(
-            _ask(client, state, first | {"later": LATER_QUESTION}), _ask(client, latest, about_the_latest)
-        )
-        answers = asked | on_latest
-        later = [on_latest, asked]
+    answers, later = await _first_answers(client, request)
     requests, p_requests = _answer(answers, "requests")
     if requests == ALL_BUT:
         raise HandOff("the request leaves a device out")
@@ -265,63 +292,122 @@ async def decider_form(
         # The whole message's route answers fit none of its parts. A time for later holds for the whole message: a
         # split may drop it.
         _check_now(later, threshold)
-        return Form(True, NO_ACTION, NO_ROOM, NO_DEVICE, None)
-    route = await _route(client, state, answers, threshold)
+        return Form(True, NO_ACTION, NO_ROOM, NO_DEVICE, None, taken_back=_is_taken_back(answers, text))
+    route = await _route(client, request.state, answers, threshold)
+    # A decider takes the question whether something is open for the order to open it.
+    if route == CONTROL and asks_for_a_state(text, _all_names(devices, areas)):
+        route = READ
     if route in _ACTING_ROUTES:
         _check_now(later, threshold)
     room, p = _answer(answers, "room")
-    if room == OTHER_ROOM and route in _DEVICE_ROUTES and names_a_room(text, areas):
-        # A room the menu lacks may be one of the home's, misheard or in another language: the text model can tell.
-        raise HandOff("another room: a room word the menu lacks")
-    sure_room = room if _passes("room", p, threshold) and room not in (NO_ROOM, OTHER_ROOM) else None
+    sure_room = await _sure_room(request, route, room, p)
     # The change first: its devices make the menu (a lock word means the lock, not the door sensor beside it).
-    change = await _change_asked(client, state, text, language, threshold) if route == CHANGED else None
+    change = await _change_asked(client, request) if route == CHANGED else None
     able = devices if change is None else {label: d for label, d in devices.items() if can_make(change, d)}
-    action, device = await _route_answers(client, state, text, route, able, areas, sure_room, threshold)
+    action, device = await _route_answers(client, replace(request, devices=able), route, sure_room)
     if route == LIST and LIST_ACTIONS[action].intent is not None:  # a question about the list changes nothing
         _check_now(later, threshold)
     if _below("room", p, threshold):
         # An unsure room matters only where it picks the device.
-        if route in _DEVICE_ROUTES and not await _stands_without_room(room, device, devices, text, state, areas, language):
-            raise HandOff(_unsure(f"room {room}", p, threshold))
+        if route in _DEVICE_ROUTES and not await _stands_without_room(request, room, device):
+            raise HandOff(_unsure(f"room {room}", p, threshold), _state_question(route))
         room = NO_ROOM
-    if action == CHAT:
-        await _confirm_chat(client, state, threshold)
-    if action == CALENDAR:
-        await _confirm_calendar_question(client, state, threshold)
-    if action == REMEMBER:
-        raise HandOff(REMEMBER_HANDOFF)
-    media = await _media_answer(client, with_rules(state, rules), text, areas, room != NO_ROOM, threshold) \
-        if action == PLAY else None
-    statistic = _sure(await _ask(client, state, {"statistic": STATISTIC_QUESTION}), "statistic", threshold) \
+    await _confirm(client, request, action)
+    media = await _media_answer(client, request, room_named=room != NO_ROOM) if action == PLAY else None
+    statistic = _sure(await _ask(client, request.state, {"statistic": STATISTIC_QUESTION}), "statistic", threshold) \
         if action == PAST else None
-    before = previous_user_text(state)
-    room_named = names_a_room(text, areas) or names_a_room(before, areas)
     # A room a request names is sure well above the bar; the decider gave rooms no word names well below it.
     room_clear = _passes("room_clear", p, _run_off(threshold))
-    room_wide = action in ROOM_ACTIONS and sure_room is not None and room_named and room_clear and \
-        lights_in(devices, sure_room) > 1 and asks_for_lights(action, text) and \
-        _sure(await _ask(client, state, {"scope": SCOPE_QUESTION}), "scope", threshold) == ALL_LIGHTS
+    room_named = names_a_room(text, areas) or names_a_room(previous_user_text(request.state), areas)
+    room_wide = sure_room is not None and room_named and room_clear and \
+        await _means_every_light(client, request, action, sure_room)
     action, value, step = _level_asked(action, text)
-    return Form(False, action, room, device, value, media, statistic, room_wide, change,
-                room_named=room_named, room_clear=room_clear, step=step)
+    return Form(False, action, room, device, value, media, statistic, room_wide, change, room_named=room_named,
+                room_said=names_a_room(text, areas, await request.language),
+                topic_said=names_a_topic(without_rooms(text, areas)), room_clear=room_clear, step=step,
+                taken_back=_is_taken_back(answers, text))
 
 
-async def _follow_up_form(
-    client: DecisionClient, state: str, text: str, devices: dict[str, Candidate], last_device: str, threshold: float
-) -> Form | None:
+async def _first_answers(
+    client: DecisionClient, request: Request
+) -> tuple[dict[str, dict], list[dict[str, dict]]]:
+    """The answers every request needs, and those that hold one to the later question."""
+    first = {
+        "route": {"type": "choice", "instructions": "What does the user want?", "criteria": ROUTES},
+        "room": {"type": "choice", "instructions": "Which room does the user name?", "criteria": _room_menu(request.areas)},
+    }
+    latest = state_text(request.text)
+    about_the_latest = {"requests": REQUESTS_QUESTION, "later": LATER_QUESTION, "taken_back": TAKEN_BACK_QUESTION}
+    if latest == request.state:
+        answers = await _ask(client, request.state, about_the_latest | first)
+        return answers, [answers]
+    # A follow-up's time may be in the turn before.
+    asked, on_latest = await asyncio.gather(
+        _ask(client, request.state, first | {"later": LATER_QUESTION}), _ask(client, latest, about_the_latest)
+    )
+    return asked | on_latest, [on_latest, asked]
+
+
+def _state_question(route: str) -> StateQuestion | None:
+    return StateQuestion() if route == READ else None
+
+
+async def _sure_room(request: Request, route: str, room: str, p: float) -> str | None:
+    """The room of the home the decider is sure of; HandOff when the text names another one."""
+    if room == OTHER_ROOM and route in _DEVICE_ROUTES and names_a_room(request.text, request.areas):
+        # A room the menu lacks may be one of the home's, misheard or in another language: the text model can tell.
+        raise HandOff("another room: a room word the menu lacks", _state_question(route))
+    if not _passes("room", p, request.threshold) or room in (NO_ROOM, OTHER_ROOM):
+        return None
+    if route in _DEVICE_ROUTES and \
+            not any(names(d, request.text) for d in request.devices.values() if d.area == room) and \
+            names_another_room(request.text, room, request.areas, await request.language):
+        raise HandOff(f"the text names another room than {room}", _state_question(route))
+    return room
+
+
+async def _confirm(client: DecisionClient, request: Request, action: str) -> None:
+    """HandOff for what the text model does, and for a chat or a calendar question that may be something else."""
+    if action == CHAT:
+        await _confirm_chat(client, request.state, request.threshold)
+    if action == CALENDAR:
+        await _confirm_calendar_question(client, request.state, request.threshold)
+    if action == REMEMBER:
+        raise HandOff(REMEMBER_HANDOFF)
+
+
+async def _means_every_light(client: DecisionClient, request: Request, action: str, room: str) -> bool:
+    """Whether the request is for all lights of the room, not for one of them."""
+    if action not in ROOM_ACTIONS or lights_in(request.devices, room) < 2 or not asks_for_lights(action, request.text):
+        return False
+    if says_only_light(request.text, request.devices):
+        return True
+    scope = await _ask(client, request.state, {"scope": SCOPE_QUESTION})
+    return _sure(scope, "scope", request.threshold) == ALL_LIGHTS
+
+
+def _all_names(devices: dict[str, Candidate], areas: dict[str, list[str]]) -> str:
+    """Every name of the home's devices and rooms."""
+    named = [name for device in devices.values() for name in (device.name, *device.aliases)]
+    return " ".join([*named, *areas, *(alias for aliases in areas.values() for alias in aliases)])
+
+
+async def _follow_up_form(client: DecisionClient, request: Request, last_device: str) -> Form | None:
     """The form of a request that only continues the previous turn: a command for that turn's device.
 
     Code knows such a request by its words (follow_up.continues_previous) and its device from the turn before, so
     only the action is asked, with the device named in the state. None when the decider is not sure of an action
     the device can do: the request then is one like any other (a stop for the music after a turn about a lamp).
     """
-    device = devices[last_device]
-    answers = await _ask(client, with_device(state, device.name), {"action": _ACTION_QUESTION})
-    bar = _run_off(threshold)  # a few words say little: a wrong action would hit a device nobody named
+    text, device = request.text, request.devices[last_device]
+    answers = await _ask(client, with_device(request.state, device.name), {"action": _ACTION_QUESTION})
+    bar = _run_off(request.threshold)  # a few words say little: a wrong action would hit a device nobody named
     try:
         action = _action_answer(answers, text, device, bar)
     except HandOff:
+        return None
+    # The words tell the way, not that they are about this device.
+    if action != "stop" and not _passes("action", _answer(answers, "action")[1], bar):
         return None
     if device.domain not in ACTIONS[action].domains:
         return None
@@ -329,36 +415,29 @@ async def _follow_up_form(
     return Form(False, action, NO_ROOM, last_device, value, step=step, follows=True)
 
 
-async def _stands_without_room(
-    room: str,
-    device: str,
-    devices: dict[str, Candidate],
-    text: str,
-    state: str,
-    areas: dict[str, list[str]],
-    language: asyncio.Task[str | None],
-) -> bool:
-    """Whether the device the decider picked holds although it doubted the room."""
-    picked = devices.get(device)
+async def _stands_without_room(request: Request, room: str, device: str) -> bool:
+    """Whether the request holds although the decider doubted its room: its device, or the light, needs none."""
+    if asks_for_the_light(request.text) and not names_a_room(request.state, request.areas):
+        return True
+    picked = request.devices.get(device)
     if picked is None:
         return False
-    if room != OTHER_ROOM and named_only_by(picked, devices, text):
+    if room != OTHER_ROOM and named_only_by(picked, request.devices, request.text):
         return True
-    if not only_of_its_kind(picked, devices):
+    if not only_of_its_kind(picked, request.devices):
         return False
-    # Room words are known only in the languages with a module (rooms.py); a follow-up keeps the room of `state`.
-    return await language in LANGUAGES and not names_a_room(state, areas)
+    # Room words are known only in the languages with a module (rooms.py); a follow-up keeps the room of the state.
+    return await request.language in LANGUAGES and not names_a_room(request.state, request.areas)
 
 
-async def _change_asked(
-    client: DecisionClient, state: str, text: str, language: asyncio.Task[str | None], threshold: float
-) -> str:
+async def _change_asked(client: DecisionClient, request: Request) -> str:
     """Which change of a device the user asks about; HandOff for an opening that may be a lock's."""
-    if locking := lock_direction(text):
+    if locking := lock_direction(request.text):
         return locking
-    change = _sure(await _ask(client, state, {"change": CHANGE_QUESTION}), "change", threshold)
-    if change in OPENING_CHANGES and await language not in LANGUAGES:
-        if _passes("lock", float((await _ask(client, state, {"lock": LOCK_CHECK}))["lock"]["noul"]), threshold):
+    change = _sure(await _ask(client, request.state, {"change": CHANGE_QUESTION}), "change", request.threshold)
+    if change in OPENING_CHANGES and await request.language not in LANGUAGES:
+        lock = (await _ask(client, request.state, {"lock": LOCK_CHECK}))["lock"]
+        if _passes("lock", float(lock["noul"]), request.threshold):
             raise HandOff(f"changed: {change}, or a lock")
     return change
 
@@ -381,29 +460,23 @@ _ACTION_QUESTION = {"type": "choice", "instructions": "What does the user want d
                     "criteria": {name: action.description for name, action in ACTIONS.items()}}
 
 
-async def _route_answers(
-    client: DecisionClient,
-    state: str,
-    text: str,
-    route: str,
-    devices: dict[str, Candidate],
-    areas: dict[str, list[str]],
-    room: str | None,
-    threshold: float,
-) -> tuple[str, str]:
+async def _route_answers(client: DecisionClient, request: Request, route: str, room: str | None) -> tuple[str, str]:
     """The action and the device label for the route, from a second request of the route's own questions."""
+    text, devices, areas, threshold = request.text, request.devices, request.areas, request.threshold
     if route == CONTROL:
         questions = {"action": _ACTION_QUESTION,
                      "device": _device_question(_lights_if_asked(devices, text), text, areas, CONTROLLABLE, room)}
-        answers = await _ask(client, state, questions)
+        answers = await _ask(client, request.state, questions)
         device = _device_answer(answers, threshold)
         return _action_answer(answers, text, devices.get(device), threshold), device
     if route in (READ, PLAY, PAST, CHANGED):
         domains = {READ: READABLE, PLAY: MEDIA_DOMAINS, PAST: SENSOR_DOMAINS, CHANGED: CHANGE_DOMAINS}[route]
-        answers = await _ask(client, state, {"device": _device_question(devices, text, areas, domains, room)})
+        if route in (READ, PAST) and (quantity := quantity_in(text)):
+            devices = _measuring_or_named(devices, quantity, text)
+        answers = await _ask(client, request.state, {"device": _device_question(devices, text, areas, domains, room)})
         return route, _device_answer(answers, threshold)
     if route == LIST:
-        return _sure(await _ask(client, state, {"list": LIST_STEP}), "list", threshold), NO_DEVICE
+        return _sure(await _ask(client, request.state, {"list": LIST_STEP}), "list", threshold), NO_DEVICE
     return route, NO_DEVICE
 
 
@@ -435,12 +508,57 @@ async def _ask(client: DecisionClient, state: str, questions: dict[str, dict]) -
 
 
 def _action_answer(answers: dict[str, dict], text: str, device: Candidate | None, threshold: float) -> str:
-    """The decider's sure action; unsure, a stop the text says for a sure device that can stop."""
-    _, p = _answer(answers, "action")
+    """The decider's sure action; the text's own words where they are clear.
+
+    Of an action and its opposite the one the text says, for a device that no wrong move opens to others.
+    """
+    action, p = _answer(answers, "action")
     unsure = _below("action", p, threshold)
-    if unsure and device is not None and STOP_WORDS.search(text) and device.domain in ACTIONS["stop"].domains:
-        return "stop"
+    if device is not None:
+        is_shade = device.domain == "cover" and SHADES.search(text) is not None
+        may_stop = device.domain in ACTIONS["stop"].domains and STOP_WORDS.search(text)
+        if may_stop and (unsure or action == "stop"):
+            if is_shade and _orders_a_move_too(text):
+                raise HandOff("the request asks to stop and to move")
+            return "stop"
+        if is_shade and (moved := _shade_moved(text, device, action)) is not None:
+            if action == "stop" and not unsure:
+                raise HandOff(f"the decider says stop, the words say {moved}")
+            return moved
+        if (action in SOUND_ACTIONS or _harmless(device)) and (said := direction_said(text, action)) is not None:
+            return said
     return _sure(answers, "action", threshold)
+
+
+def _orders_a_move_too(text: str) -> bool:
+    """Whether a request to stop also says where to: a position, or a direction ordered apart from the stop."""
+    if value_in(text, "set_position") is not None:
+        return True
+    parts = [part for clause in clauses(text) for part in _JOINED.split(clause)]
+    return any(says_a_direction(part) and orders(part) for part in parts if not STOP_WORDS.search(part))
+
+
+def _shade_moved(text: str, shade: Candidate, action: str) -> str | None:
+    """How the text wants a blind moved; None where its words do not say.
+
+    HandOff for a part of the way without a percent, and for a percent the decider's action would drop.
+    """
+    if shade.measures not in SHADING - {"awning"}:  # up and down say nothing of an awning
+        return None
+    text = without(text, (shade.name, *shade.aliases))
+    direction = direction_said(text, "open")
+    if (value := value_in(text, "set_position")) is not None:
+        # Closed by 30 percent is 70 percent open; closed down to 30 percent is not.
+        if action in ("open", "close") or (direction == "close" and value != _HALF_WAY and not level_stated(text)):
+            raise HandOff("how far the request wants the cover moved is open")
+        return "set_position"
+    if direction is not None and says_partly(text):
+        raise HandOff("how far the request wants the cover moved is open")
+    return direction
+
+
+def _harmless(device: Candidate) -> bool:
+    return device.domain in ("light", "fan", "media_player") or is_a_shade(device)
 
 
 def _device_answer(answers: dict[str, dict], threshold: float) -> str:
@@ -475,19 +593,17 @@ async def _confirm_calendar_question(client: DecisionClient, state: str, thresho
         raise HandOff(f"calendar: the request may change the calendar, {_unsure(f'kind {choice}', p, bar)}")
 
 
-async def _media_answer(
-    client: DecisionClient, state: str, text: str, areas: dict[str, list[str]], room_named: bool, threshold: float
-) -> Media:
+async def _media_answer(client: DecisionClient, request: Request, *, room_named: bool) -> Media:
     """What to play: the name from the text, its kind from the decider.
 
     Unsure, its likeliest kinds go with the name, for a lookup in Music Assistant before playing.
     """
-    rooms = [name for area, aliases in areas.items() for name in (area, *aliases)]
-    name, artist = named_in(text, rooms, room_named)
+    rooms = [name for area, aliases in request.areas.items() for name in (area, *aliases)]
+    name, artist = named_in(request.text, rooms, room_named, _all_names(request.devices, {}))
     wanted, question = kind_question(name, artist)
-    answers = await _ask(client, f"{state} {wanted}", {"media": question})
+    answers = await _ask(client, f"{with_rules(request.state, request.rules)} {wanted}", {"media": question})
     media_type, p = _answer(answers, "media")
-    if _passes("media", p, threshold):
+    if _passes("media", p, request.threshold):
         return Media(media_type, name, artist)
     probabilities = answers["media"].get("probabilities") or {}
     likeliest = sorted(probabilities, key=lambda kind: probabilities[kind], reverse=True)
@@ -499,6 +615,12 @@ def _lights_if_asked(devices: dict[str, Candidate], text: str) -> dict[str, Cand
     if not LIGHT_WORDS.search(text):
         return devices
     return {label: d for label, d in devices.items() if is_a_light(d)} or devices
+
+
+def _measuring_or_named(devices: dict[str, Candidate], quantity: str, text: str) -> dict[str, Candidate]:
+    """The devices that measure the quantity asked for, and those a word of the question names."""
+    # Any other device would hand off (command.py). A named one stays, else the decider takes a sensor in its place.
+    return {label: d for label, d in devices.items() if measures(d, quantity) or shares_a_word(d, text)}
 
 
 def _narrowed(devices: dict[str, Candidate], text: str, areas: dict[str, list[str]]) -> dict[str, Candidate]:
@@ -526,6 +648,12 @@ def _check_now(later: list[dict[str, dict]], threshold: float) -> None:
             raise HandOff(f"a command for later: later {choice} p={p:.2f}")
         if _below("later", p, bar):
             raise HandOff(f"a command for later? {_unsure(f'later {choice}', p, bar)}")
+
+
+def _is_taken_back(answers: dict[str, dict], text: str) -> bool:
+    """Whether the decider is fairly sure that the message takes back what it asks for; one word cannot."""
+    choice, p = _answer(answers, "taken_back")
+    return len(text.split()) > 1 and choice == TAKEN_BACK and _passes("taken_back", p, _TAKEN_BACK_BAR)
 
 
 def _sure(answers: dict[str, dict], question: str, threshold: float) -> str:

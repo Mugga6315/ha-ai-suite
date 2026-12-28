@@ -5,11 +5,7 @@ from typing import Any
 
 import probatio
 
-from homeassistant.config_entries import (
-    SOURCE_RECONFIGURE,
-    ConfigSubentryFlow,
-    SubentryFlowResult,
-)
+from homeassistant.config_entries import SOURCE_RECONFIGURE, SubentryFlowResult
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -19,6 +15,7 @@ from homeassistant.helpers.selector import (
 
 from ..const import CONF_LLM_URL
 from ..servers import models_or_empty
+from ..settings_flow import AgentToolsFlow
 from .background import memory_subentry
 from .const import CONF_LLM_MODEL, CONF_STORE_LOCATION
 from .store_location import default_store_location, unsafe_store_location
@@ -26,7 +23,7 @@ from .store_location import default_store_location, unsafe_store_location
 MEMORY_TITLE = "Memory"
 
 
-class MemoryFlow(ConfigSubentryFlow):
+class MemoryFlow(AgentToolsFlow):
     """Add Memory once, or change its settings."""
 
     def __init__(self) -> None:
@@ -47,7 +44,7 @@ class MemoryFlow(ConfigSubentryFlow):
     async def async_step_store_info(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         """The chosen folder already holds a store: say what was found before using it."""
         if user_input is not None:
-            return self._finish()
+            return await self._finish()
         items = [f"{d}/" for d in self._existing["dirs"]] + self._existing["files"]
         return self.async_show_form(
             step_id="store_info", data_schema=probatio.Schema({}), description_placeholders={"found": ", ".join(items)}
@@ -71,12 +68,12 @@ class MemoryFlow(ConfigSubentryFlow):
             self._existing = await self.hass.async_add_executor_job(_existing_store, user_input[CONF_STORE_LOCATION])
             if self._existing["dirs"] or self._existing["files"]:
                 return await self.async_step_store_info()
-        return self._finish()
+        return await self._finish()
 
-    def _finish(self) -> SubentryFlowResult:
+    async def _finish(self) -> SubentryFlowResult:
         if self.source == SOURCE_RECONFIGURE:
             return self.async_update_and_abort(self._get_entry(), self._get_reconfigure_subentry(), data=self._input)
-        return self.async_create_entry(title=MEMORY_TITLE, data=self._input)
+        return await self._add(MEMORY_TITLE, self._input)
 
     async def _schema(self, values: dict) -> probatio.Schema:
         locations = await self.hass.async_add_executor_job(_detect_locations, self.hass)

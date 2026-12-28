@@ -11,13 +11,18 @@ from typing import Any
 from homeassistant.components import conversation
 
 from ..decider.decision import spelled_out
-from ..languages import LANGUAGE_NAMES, LANGUAGES, alternatives
+from ..languages import LANGUAGE_NAMES, LANGUAGES, alternatives, module_code
+from ..languages.words import Language
 
 LANGUAGE, NUMBERS, RAW = "language", "numbers", "raw"
 
+_WORD = re.compile(r"[^\W\d_]+")
+# The part of a request's words that names its language without another sign.
+_CLEAR_SHARE = 0.3
 _NUMBER = re.compile(r"(?<![\w.,])\d+(?:[.,]\d+)*")
 _LIST_MARKER = re.compile(r"(?m)^\s*\d+[.)]\s")
 _MONTH = alternatives(lambda language: language.time.months)
+_WEEKDAYS = [name for language in LANGUAGES.values() for names in language.days.weekdays for name in names.split("|")]
 _DAY = r"(?:3[01]|[12]\d|0?[1-9])"
 _YEAR = r"(?:,?\s*(?:19|20)\d{2}\b)?"
 _DAY_SUFFIX = rf"{alternatives(lambda language: language.time.day_suffix)}?"
@@ -36,6 +41,14 @@ _DATE_OR_TIME = re.compile(
     rf"|\b(?:\d{{1,2}}\s*[--]\s*)?\d{{1,2}}\s*{alternatives(lambda language: language.time.clock)}(?!\w)",
     re.IGNORECASE,
 )
+# A day and month in figures looks like a value. It is a date only where the model saw that day and the text reads as
+# one: after a weekday, or with its full stop when the sentence goes on.
+_WEEKDAY = "|".join(sorted({name[:length] for name in _WEEKDAYS for length in (2, 3, len(name))}, key=len, reverse=True))
+_SHORT_DATE = re.compile(
+    rf"(?:(?P<weekday>(?i:\b(?:{_WEEKDAY})[.,]?\s+))|(?<![\w.,]))(?P<day>{_DAY})\.(?P<month>1[0-2]|0?[1-9])"
+    rf"(?(weekday)(?:\.(?!\d)|(?=\s*[),:]))|\.(?=\s*[),:;–]|\s+(?:[a-zäöüß]|-\s)))(?!\s*(?i:{_UNIT}))"
+)
+_ISO_DATE = re.compile(r"\b\d{4}-(\d{2})-(\d{2})(?!\d)")
 # A time window the reply names (a window word, a count and a time unit) is no reading. A duration that is a value
 # still is: only window words count.
 _TIME_WINDOW = re.compile(
@@ -102,10 +115,16 @@ def faults(turn: Turn, language: str | None) -> list[Fault]:
     return found
 
 
-def retry_request(found: list[Fault]) -> str:
-    """The message that asks for the reply again, one the user hears instead of the checked reply."""
-    return ("Check of the reply above, before the user hears it: " + " ".join(f.text for f in found)
-            + " Write the reply the user will hear instead. The user has not heard the reply above: do not refer to it "
+RETRY_OPENS = "Check of the reply above, before the user hears it:"
+
+
+def retry_request(found: list[Fault], heard: str = "") -> str:
+    """The message that asks for the reply again; `heard`: the start of the checked reply the user has heard by now."""
+    told = " ".join([RETRY_OPENS, *(fault.text for fault in found)])
+    if heard:
+        return (f'{told} The user has heard only this part of it: "{heard.strip()}" Write what the user will hear after that '
+                "part. Do not repeat the part, and do not refer to the rest of the reply above or apologize for it.")
+    return (f"{told} Write the reply the user will hear instead. The user has not heard the reply above: do not refer to it "
             "or apologize for it.")
 
 
@@ -123,28 +142,43 @@ def _message(content: conversation.Content) -> dict[str, Any]:
     return message
 
 
-def language_of(text: str) -> str | None:
-    """The language of the user's words, by common words: the one with more of them; None when they do not decide.
+def language_of(text: str, pipeline: str) -> str | None:
+    """The language of the user's words; None when they leave it open, and no reply is then held against one.
 
-    Not the pipeline's language: an English question in a German pipeline is English; a retry would turn it German.
+    Clear words count over the pipeline's language (a tag), the others only with it.
     """
-    counts = _common_words(text)
-    best = max(counts, key=lambda code: counts[code])
-    return best if counts[best] > max((c for code, c in counts.items() if code != best), default=0) else None
+    said = _WORD.findall(text)
+    # A capital inside the text starts a name or a title, in any language.
+    own = [word.lower() for index, word in enumerate(said) if index == 0 or word[0].islower()]
+    known = {code: [word for word in own if _asks_in(language, word)] for code, language in LANGUAGES.items()}
+    only = {code: [word for word in words if not any(word in other for other_code, other in known.items()
+                                                     if other_code != code)] for code, words in known.items()}
+    lead = max(only, key=lambda code: len(only[code]))
+    if not only[lead] or any(words for code, words in only.items() if code != lead):
+        return None
+    telling = sum(map(_tells, only[lead]))
+    clear = (telling > 1 or (telling and len(only[lead]) > 2)) and len(only[lead]) / len(said) >= _CLEAR_SHARE
+    return lead if clear or lead == module_code(pipeline) else None
+
+
+def _asks_in(language: Language, word: str) -> bool:
+    return (word in language.function_words or word in language.stopwords
+            or re.fullmatch(language.media.play, word) is not None)
 
 
 def wrong_language(reply: str, language: str) -> bool:
-    """Whether the reply is in another language than `language`, by common words; one without a module passes."""
+    """Whether the reply is in another of our languages than `language`, by common words; one without a module passes."""
     if language not in LANGUAGES:
         return False
-    counts = _common_words(reply)
-    return counts[language] < max((count for code, count in counts.items() if code != language), default=0)
+    words = _WORD.findall(reply.lower())
+    common = {code: [word for word in words if word in known.function_words] for code, known in LANGUAGES.items()}
+    return any(len(others) > len(common[language]) and any(map(_tells, others))
+               for code, others in common.items() if code != language)
 
 
-def _common_words(text: str) -> dict[str, int]:
-    """How many of each language's common words the text holds."""
-    words = re.findall(r"[^\W\d_]+", text.lower())
-    return {code: sum(word in language.function_words for word in words) for code, language in LANGUAGES.items()}
+def _tells(word: str) -> bool:
+    """Whether a common word is long enough to be of one language: many share the shortest ones (on, a, no, is)."""
+    return len(word) > 2
 
 
 def invented_numbers(reply: str, seen: str) -> list[str]:
@@ -153,7 +187,7 @@ def invented_numbers(reply: str, seen: str) -> list[str]:
     # are no source.
     user_words = spelled_out(_user_words(seen))
     sources = _source_values(seen) + _source_values(user_words)
-    said = _TIME_WINDOW.sub(" ", _DATE_OR_TIME.sub(" ", reply))
+    said = _TIME_WINDOW.sub(" ", _without_seen_dates(_DATE_OR_TIME.sub(" ", reply), seen))
     tokens = [(t, vs) for t, vs in readings(said) if not all(v <= _SMALL_INT and v == int(v) for v in vs)]
     unplaced = [(t, vs) for t, vs in tokens if not any(_matches(t, v, sources) for v in vs)]
     if not unplaced:
@@ -161,6 +195,16 @@ def invented_numbers(reply: str, seen: str) -> list[str]:
     placed = [v for t, vs in tokens if (t, vs) not in unplaced for v in vs]
     computed = _derived([v for _, vs in readings(user_words) for v in vs] + placed)
     return [t for t, vs in unplaced if not any(_matches(t, v, computed) for v in vs)]
+
+
+def _without_seen_dates(reply: str, seen: str) -> str:
+    """The reply without the days it gives in figures that the model saw as a date."""
+    days = {(int(day), int(month)) for month, day in _ISO_DATE.findall(seen)}
+
+    def cut(date: re.Match[str]) -> str:
+        return " " if (int(date["day"]), int(date["month"])) in days else date[0]
+
+    return _SHORT_DATE.sub(cut, reply)
 
 
 def readings(text: str) -> list[tuple[str, list[float]]]:

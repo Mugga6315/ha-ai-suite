@@ -2,7 +2,9 @@
 
 from .words import (
     Calendar,
+    Covers,
     Days,
+    Directions,
     Language,
     Levels,
     Lights,
@@ -10,6 +12,7 @@ from .words import (
     Locks,
     Media,
     Numbers,
+    Orders,
     Reads,
     Replies,
     Requests,
@@ -17,6 +20,9 @@ from .words import (
     Time,
     Timers,
 )
+
+_VERB = r"\b(?:turn|switch|put|flip|power|shut)\s+(?:(?:it|them|this|that)\s+)?"
+_ENDS = r"(?=\s*(?:$|[,.!?]|(?:please|again|now|in|at|for|and|then|here|upstairs|downstairs)\b))"
 
 LANGUAGE = Language(
     name="English",
@@ -27,7 +33,9 @@ LANGUAGE = Language(
     }),
     function_words=frozenset({
         "the", "is", "and", "not", "i", "it", "you", "are", "a", "no", "there", "has", "have", "been", "your", "now",
-        "on", "of", "to", "today", "sorry",
+        "on", "of", "to", "today", "off", "this", "that", "with", "for", "from", "at", "by", "were",
+        "does", "did", "what", "which", "how", "when", "where", "my", "us", "they", "or", "but", "if", "can",
+        "could", "would", "should", "about", "just", "only", "currently", "tomorrow", "yesterday", "please", "thanks",
     }),
     days=Days(
         weekdays=("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
@@ -65,6 +73,12 @@ LANGUAGE = Language(
     reads=Reads(
         temperature=r"temperature|\b(?:hot|cold)\b",
         humidity=r"humid",
+        air_quality=(
+            r"\bair quality\b|\bstuffy\b|\b(?:bad|good|stale) air\b|"
+            r"\bhow(?:'s| is) the air(?=\s*(?:[.,!?]|$)|\s+(?:in|at|here|today|now|outside|inside|upstairs|downstairs)\b)|"
+            r"\bthe air\s+(?:(?:in|at|here|outside|inside|upstairs|downstairs|still|too|so|very|really)\b.*\s)?"
+            r"(?:good|bad|fresh|stale|clean|ok|okay|fine|healthy)\b"
+        ),
         battery=r"\bbatter(?:y|ies)\b",
         degrees=r"degrees?",
         percent=r"percent",
@@ -80,12 +94,29 @@ LANGUAGE = Language(
     requests=Requests(
         half=r"\bhalf\b",
         stop=r"\bstop\b",
-        negation=r"\b(?:not|never|no|none)\b|n't\b",
+        # The contraction with any mark for the apostrophe, or none.
+        negation=r"\b(?:not|never|nevermind|no|none|nothing|cannot|(?:do|does|did|wo|ca|should|must)n\W?t)\b|n['’]t\b",
+        question=(
+            r"^\W*(?:(?:and|but|so|ok|okay|hey)\b\W*)*(?:is|are|am i|was|were|does|did|has|how|what|which|who|where|when|why|"
+            r"(?:do|have) (?:i|we|you|they)|(?:should|shall) (?:i|we))\b"
+        ),
+        colours={colour: colour for colour in (
+            "red", "green", "blue", "yellow", "orange", "purple", "violet", "pink", "turquoise",
+        )},
+        more_than_a_switch=(
+            r"\b(?:white|colou?r\w*|blink\w*|flash\w*|toggle|speed|"
+            r"percent|only|low|medium|high|slow\w*)\b|%"
+        ),
         follow_up=frozenset({
             "on", "off", "back", "again", "and", "please", "it", "that", "a", "bit", "little", "much", "more", "less",
             "turn", "switch", "make", "set", "put", "to", "by", "up", "down", "louder", "quieter", "brighter",
             "darker", "dimmer", "warmer", "cooler", "colder", "higher", "lower", "percent", "degree", "degrees", "stop",
             "pause", "open", "close",
+        }),
+        bare=frozenset({
+            "now", "quickly", "once", "do", "go", "can", "could", "you", "them", "this", "the", "shut", "raise", "opened",
+            "closed", "dim", "in", "here", "there", "about", "ok", "okay", "yes", "yeah", "yep", "sure", "just", "simply", "so", "well",
+            "then", "thanks", "thank", "hey", "hi", "hello", "sorry", "let", "s",
         }),
     ),
     rooms=Rooms(
@@ -95,10 +126,88 @@ LANGUAGE = Language(
             r"\b(?:ground|first|second|top|upper|lower) floor"
         ),
         before_room=r"in the|in|on the",
+        kinds={
+            "attic": r"\battic|\bloft",
+            "balcony": r"balcony",
+            "basement": r"basement|cellar",
+            "bathroom": r"\bbath(?:room)?|toilet",
+            "bedroom": r"bedroom",
+            "dining room": r"dining ?room",
+            "garage": r"garage",
+            "garden": r"garden|\b(?:back)?yard",
+            "guest room": r"guest ?(?:bed)?room",
+            "hallway": r"hallway|\bhall\b|corridor",
+            "kids room": r"\b(?:kid|child)\w*(?:'?s?'?) (?:bed)?room|nursery",
+            "kitchen": r"kitchen",
+            "laundry": r"laundry",
+            "living room": r"living ?room|lounge",
+            "office": r"office|\bstudy\b",
+            "terrace": r"terrace|patio|porch",
+        },
+        kind_parts={
+            "bathroom": r"\bbath|shower|restroom|\bwc\b|powder",
+            "bedroom": r"\bbed",
+            "dining room": r"\bdining",
+            "guest room": r"\bguest",
+            "hallway": r"\bhall|entrance|entry|foyer|landing|stair",
+            "kids room": r"\bkid|\bchild|\bbaby",
+            "laundry": r"utility",
+            "living room": r"\bliving|family",
+            "office": r"\bstudy",
+        },
+        several=r"house|floor|flat\b|apartment|studio|storey|upstairs|downstairs|annex",
+        elsewhere=(
+            r"\b(?:except|excluding|apart from|outside of|everywhere|anywhere|elsewhere|others?|but|"
+            r"only (?:in|on|the))\b"
+        ),
     ),
     locks=Locks(
         unlocked=r"\bunlock",
         locked=r"\block|deadbolt",
+    ),
+    orders=Orders(
+        imperative=(
+            r"turn|switch|put|set|make|close|shut|open|lock|unlock|dim|raise|lower|pull|let|start|stop|play|pause|mute|"
+            r"unmute|skip|kill|bring|move|flip|power|get|increase|decrease|crank|activate|deactivate"
+        ),
+        polite=(
+            r"\b(?:can|could|would|will) you\b|\bi(?:'d| would) like\b|\bi (?:want|need)\b|\bdo me a favou?r\b|\bmake sure\b"
+        ),
+        asks_or_tells=(
+            r"is|are|was|were|been|do|does|did|has|had|have|should|shall|must|may|might|can|could|would|will|i|"
+            r"i've|i'm|it's|that's|what's|how|what|which|who|where|why|whether|someone|somebody|anyone|anybody|"
+            r"remember|remind|forget|still|opens|closes|locks|works|opened|closed|locked|unlocked|turned|switched"
+        ),
+        condition=r"if|when|once|unless|until|while|before|after|as soon as|in case",
+        leave=r"\b(?:leave|keep)\b",
+        or_not=r"\bright\W*$|\bor not\W*$|\b(?:on|open|up) or (?:off|closed|shut|down)\b|\b(?:off|closed|shut|down) or (?:on|open|up)\b",
+        lasting=(
+            r"remember|note|always|never|ever|from now on|future|every\w*|each|any ?more|mornings?|evenings?|nights?|rule"
+        ),
+        not_so=r"\bnot (?:quite )?(?:so|as|too|that)\b",
+        opening=r"yes|yeah|ok|okay|please|hey|and|but|so|then|now|just|go ahead and|actually",
+        state_opens=r"is",
+        state=r"on|off|open|closed|shut|locked|unlocked|up|down|running",
+        beside_state=frozenset({"the", "it", "in", "at", "still", "already", "now", "currently", "right", "also", "here", "please"}),
+    ),
+    directions=Directions(
+        # "on" and "out" also stand before a place: as a particle they follow the verb or end what they belong to.
+        on=rf"{_VERB}on\b|\bon\b{_ENDS}",
+        off=rf"\boff\b|{_VERB}out\b|\bout\b{_ENDS}",
+        open=r"\b(?:open|raise|up|extend)\b",
+        close=r"\b(?:closed?|shut|lower|down|retract)\b",
+        mute=(
+            r"\bmut(?:e|ed|ing)\b|\bsilen|\bquiet\b|\b(?:sound|audio)\b.*\boff\b|\boff\b.*\b(?:sound|audio)\b"
+        ),
+        unmute=(
+            r"\bun-?mut|^(?!.*\boff\b).*\b(?:sound|audio)\b.*\b(?:on|back)\b|\bon\b.*\b(?:sound|audio)\b|"
+            r"\bmut(?:e|ed|ing)\b.*\boff\b|\b(?:off|stop|end|remove)\b.*\bmut"
+        ),
+    ),
+    covers=Covers(
+        doors=r"\b(?:garage|(?:front|back|side|main) doors?|\w*doors?|gates?|barrier|hatch|driveway|windows?|skylight)\b",
+        any_door=r"\b(?:doors?|gates?|windows?)\b",
+        shades=r"\b(?:\w*blinds?|shades?|shutters?|curtains?|drapes?|awnings?|screens?|covers?|sunscreens?)\b",
     ),
     lists=Lists(
         tick_off=r"\b(?:check|tick)(?:ed)?\s+off\b|\bmark\w*\b.*\b(?:done|complete)",
@@ -115,18 +224,26 @@ LANGUAGE = Language(
         pronouns=frozenset({"it"}),
     ),
     media=Media(
-        play=r"play|put on|i want to (?:hear|listen to)|i'd like to hear",
+        play=r"play|start(?: playing)?|put on|i want to (?:hear|listen to)|i'd like to hear",
+        play_not=(
+            r"^\W*(?:please )?(?:(?:can|could|would) you )?(?:please )?(?:do not|don\W?t|never|not) (?:play|start|put on)\b(?! now\b)|"
+            r"\bno music\b"
+        ),
         play_end=r"",
+        play_last=r"",
+        filler=r"",
+        put_on=r"(?:put|turn|switch) (?P<name>.+) on",
         kind_articles=r"the|a",
         kinds=r"playlist|album|song|track|radio station",
         by=r"by",
-        anything=frozenset({"music", "something", "songs", "some music", "some songs"}),
+        anything=frozenset({"music", "radio", "something", "songs", "some music", "some songs"}),
         skip_articles=r"the",
         queue=r"next|previous|last",
         again=r"again",
     ),
     lights=Lights(
         words=r"light|lamp",
+        of_the_room=r"light|lights|lighting",
         generic=r"light|lights|lamp|lamps|lighting",
         not_a_kind=frozenset({"the", "all", "my", "our", "these", "those", "turn", "switch", "dim", "set"}),
     ),
@@ -140,13 +257,14 @@ LANGUAGE = Language(
         compound=r"\b(?P<tens>{tens})[- ](?P<unit>{units})\b",
     ),
     levels=Levels(
-        higher=r"brighter|louder|warmer|higher",
-        lower=r"dimmer|darker|quieter|softer|colder|cooler|lower",
+        higher=r"brighter|louder|warmer|higher|faster",
+        lower=r"dimmer|darker|quieter|softer|colder|cooler|lower|slower",
         up=r"up|increase|raise",
         down=r"down|decrease|reduce|dim",
         more=r"more|less|further|another|again|extra|additional",
         at=r"to",
         by=r"by",
+        partly=r"bit|little|touch|crack|slightly|partly|partially|partway|some|half\w*",
     ),
     timers=Timers(
         word=r"timer",
@@ -161,6 +279,19 @@ LANGUAGE = Language(
         half=r"half an?|half",
         one_and_a_half=r"one and a half",
         joins=r"and",
+        delay=r"in",
+        for_a_while=r"for",
+        other_times=r"daily|every\w*|each|always|permanently|today|tonight|tomorrow|later|at \d+",
+        unread=(
+            r"hours?|minutes?|mins?|seconds?|secs?|quarters?|days?|weeks?|months?|moments?|while|bit|soon|shortly|noon|"
+            r"midnight|o'clock|[ap]m|eventually|sometime|afterwards|overnight|weekdays|weekly|monthly|hourly|regularly|twice|"
+            r"(?:at|by|in the|this|during the) (?:night|morning|afternoon|evening|day|sunset|sunrise|dusk|dawn|bedtime)|"
+            r"(?:at|around|about|by|from|past|in) \d+|\d+:\d+"
+        ),
+        then=r"and|then|but|or|before|after|until|till",
+        follows=r"and|then|but",
+        after=r"after",
+        ending=frozenset({"again", "back", "then", "please"}),
     ),
     replies=Replies(
         speech={

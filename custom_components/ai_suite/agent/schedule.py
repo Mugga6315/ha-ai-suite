@@ -1,22 +1,23 @@
 """Commands for later and timers: what runs at a set time without the model.
 
-Entries survive a restart; one whose time passed while Home Assistant was down is dropped: nobody asked for it late.
+Entries survive a restart; one whose time passed while Home Assistant was down is dropped: nobody asked for it late. The
+user is told of a command: what it was to switch off may still be on.
 """
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Container, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, NamedTuple
 import uuid
 
 import probatio
 
 from homeassistant.components import conversation
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
@@ -30,7 +31,7 @@ from ..const import AGENT_PLATFORM, DOMAIN
 from ..home import satellite_area
 from ..languages import language_of_tag
 from ..tools.spec import READ_ONLY, SpecTool, ToolArgs, ToolError, ToolSpec
-from ..tools.when import WEEKDAYS
+from ..tools.when import WEEKDAYS, fmt_length, in_words
 from .ring import async_ring
 from .tools import WrappedTool, lists_unquoted, visible_tools
 
@@ -44,7 +45,16 @@ LIST_TOOL = "list_timers_and_commands"
 CANCEL_TOOL = "cancel_timer_or_command"
 # What an entry does when its time comes: call a tool, or ring.
 COMMAND, TIMER = "command", "timer"
+# A delay that counts from the command before it in the same call.
+PREVIOUS = "previous_command"
 
+# A clock time in minutes does not tell near commands apart: they are said by their delays, unless one runs this late.
+CLOCK_FROM = timedelta(minutes=5)
+# Names only what the result gives: asked for a clock time that is not there, the model looks up the clock.
+SAY_THE_TIMES = (
+    "Nothing was done now. Tell the user for every command its {given} as stated here, not as you read the request: a "
+    "delay that was misread must be heard."
+)
 _CLOCK_TIME = re.compile(r"^(\d{1,2}):(\d{2})$")
 # A call the model repeats (in the same round or the next) is no second command: same call and asked time, run times
 # this close, as rounds are seconds apart and their in_seconds times differ by that much.
@@ -132,6 +142,9 @@ class Schedule:
                 continue
             if entry.run_at > now:
                 self._arm(entry)
+            elif entry.kind == COMMAND:
+                # A notification, no announcement: Home Assistant may start in the night, after a power cut.
+                await _async_tell_failed(self._hass, replace(entry, device_id=None))
         if len(self._entries) < len(stored):
             await self._async_save()
 
@@ -175,10 +188,13 @@ class Schedule:
         """The timers and commands for later, the next one first."""
         return sorted(self._entries.values(), key=lambda entry: entry.run_at)
 
-    def scheduled_like(self, entry: ScheduledEntry) -> ScheduledEntry | None:
-        """An entry already scheduled with the same call and asked time, from the same device, for about the same time."""
+    def scheduled_like(self, entry: ScheduledEntry, taken: Container[str] = ()) -> ScheduledEntry | None:
+        """An entry already scheduled with the same call and asked time, from the same device, for about the same time.
+
+        `taken` holds the ids that are another command's already.
+        """
         return next((pending for pending in self._entries.values()
-                     if _same_call(pending) == _same_call(entry)
+                     if pending.id not in taken and _same_call(pending) == _same_call(entry)
                      and abs(pending.run_at - entry.run_at) <= SAME_TIME), None)
 
     def tools(self, offered: list[WrappedTool]) -> list[llm.Tool]:
@@ -271,19 +287,41 @@ async def _async_call(hass: HomeAssistant, command: ScheduledEntry) -> None:
     if tool is None:
         raise HomeAssistantError(f"{command.api_id} no longer has this tool")
     tool_input = llm.ToolInput(tool_name=tool.name, tool_args=dict(command.arguments))
+    # Read before the call: a device may become unavailable because the command switched it off.
+    unavailable = {state.entity_id for state in hass.states.async_all() if state.state == STATE_UNAVAILABLE}
     result = await tool.async_call(hass, tool_input, context)
     if isinstance(result, llm.ToolResult) and result.error:
         raise HomeAssistantError(str(result.data))
-    _raise_if_failed(result.data if isinstance(result, llm.ToolResult) else result)
+    _raise_if_failed(result.data if isinstance(result, llm.ToolResult) else result, unavailable)
 
 
-def _raise_if_failed(data: Mapping[str, Any]) -> None:
-    """HomeAssistantError for an intent's result that failed, wholly or for some of its targets."""
-    details = data.get("data")
-    failed = (details.get("failed") or []) if isinstance(details, Mapping) else []
+def _raise_if_failed(data: Any, unavailable: Container[str]) -> None:
+    """HomeAssistantError for an intent's result that failed, wholly or for some of its targets.
+
+    Home Assistant leaves an unavailable device out and still reports it as done; the command failed when every device
+    it was for was in `unavailable`. A result of another shape is another tool's own and says nothing of a failure.
+    """
+    if not isinstance(data, Mapping):
+        return
+    failed = _targets(data, "failed")
+    reached = [target for target in _targets(data, "success")
+               if isinstance(target, Mapping) and target.get("type") == "entity"]
+    if reached and all(target.get("id") in unavailable for target in reached):
+        failed = [*failed, *reached]
     if data.get("response_type") == "error" or failed:
-        names = ", ".join(str(target.get("name") or target.get("id")) for target in failed)
+        names = ", ".join(_target_name(target) for target in failed)
         raise HomeAssistantError(f"failed for {names}" if names else str(data))
+
+
+def _targets(result: Mapping[str, Any], outcome: str) -> list[Any]:
+    """An intent result's targets with this outcome ("success", "failed"); none where the result holds no such list."""
+    details = result.get("data")
+    targets = details.get(outcome) if isinstance(details, Mapping) else None
+    return targets if isinstance(targets, list) else []
+
+
+def _target_name(target: Any) -> str:
+    return str(target.get("name") or target.get("id")) if isinstance(target, Mapping) else str(target)
 
 
 async def _async_tell_failed(hass: HomeAssistant, command: ScheduledEntry) -> None:
@@ -291,6 +329,7 @@ async def _async_tell_failed(hass: HomeAssistant, command: ScheduledEntry) -> No
     speech = language_of_tag(command.language or hass.config.language).replies.speech
     time = f"{dt_util.as_local(command.run_at):%H:%M}"
     if target := command.arguments.get("name") or command.arguments.get("area"):
+        target = ", ".join(target) if isinstance(target, list) else target
         message = speech["command_failed"].format(target=target, time=time)
     else:
         message = speech["command_failed_untargeted"].format(time=time)
@@ -298,27 +337,122 @@ async def _async_tell_failed(hass: HomeAssistant, command: ScheduledEntry) -> No
                      notification_id=f"{DOMAIN}_command_{command.id}")
 
 
-async def schedule_command(hass: HomeAssistant, scheduling: Scheduling, args: ToolArgs, context: llm.LLMContext) -> str:
-    """Check the call against its tool and schedule it."""
-    tool = scheduling.tools.get(args["tool"])
+async def schedule_command(_hass: HomeAssistant, scheduling: Scheduling, args: ToolArgs, context: llm.LLMContext) -> str:
+    """Schedule the commands for later; the answer says when each will run."""
+    planned = await _async_plan(scheduling, args["commands"], context)
+    entries = [plan.entry for plan in planned]
+    if len(entries) == 1:
+        listed, closing = [_listed(entries[0])], "Nothing was done now."
+    else:
+        listed, closing = _planned(args["commands"], entries)
+    lines = [f"{'Already scheduled' if plan.already else 'Scheduled'}: {line}"
+             for line, plan in zip(listed, planned, strict=True)]
+    return "\n".join([*lines, closing])
+
+
+class Plan(NamedTuple):
+    """An entry a call asked for; `already`: it was scheduled before, by the call this one repeats."""
+
+    entry: ScheduledEntry
+    already: bool
+
+
+async def _async_plan(
+    scheduling: Scheduling, commands: Sequence[Mapping[str, Any]], context: llm.LLMContext
+) -> list[Plan]:
+    """Check every command against its tool, then schedule them all: one that does not fit schedules none."""
+    planned: list[Plan] = []
+    try:
+        for asked in commands:
+            # Counted from the stored entry: in a repeated call the one before may be scheduled some seconds earlier.
+            command = _command(scheduling, asked, planned[-1].entry.run_at if planned else None, context)
+            # Looked up before any is added, each entry once: two alike commands of one call are both meant.
+            same = scheduling.schedule.scheduled_like(command, taken=[plan.entry.id for plan in planned])
+            planned.append(Plan(same or command, same is not None))
+    except ToolError as err:
+        raise ToolError(f"{err} Nothing was scheduled.", learn=err.learn) from err
+    for plan in planned:
+        if not plan.already:
+            await scheduling.schedule.async_add(plan.entry)
+    return planned
+
+
+async def async_schedule_intents(
+    hass: HomeAssistant, schedule: Schedule, intents: list[dict[str, Any]], context: llm.LLMContext
+) -> list[Plan]:
+    """Schedule Home Assistant intents as a model does with Assist's tools of their names; ToolError if one cannot run.
+
+    `intents`: each a tool, its arguments and in_seconds, counted from the one before it.
+    """
+    assist = await llm.async_get_api(hass, llm.LLM_API_ASSIST, context)
+    scheduling = Scheduling(schedule, {tool.name: tool for tool in visible_tools([assist])})
+    commands = [{**asked, "arguments": _tool_arguments(scheduling, asked), "counts_from": PREVIOUS if place else "now"}
+                for place, asked in enumerate(intents)]
+    return await _async_plan(scheduling, commands, context)
+
+
+async def async_schedule_while(
+    hass: HomeAssistant, schedule: Schedule, intents: list[dict[str, Any]], context: llm.LLMContext
+) -> None:
+    """The same for intents of which the last ends a while: an earlier end that would cut the new while short goes."""
+    planned = await async_schedule_intents(hass, schedule, intents, context)
+    if all(plan.already for plan in planned):
+        return
+    starts = planned[-2].entry.run_at if len(planned) > 1 else dt_util.utcnow()
+    for entry in _overtaken_ends(schedule, planned, starts):
+        if entry in schedule.pending():  # it may have run while the one before was cancelled
+            await schedule.async_cancel(entry.id)
+
+
+def _overtaken_ends(schedule: Schedule, planned: list[Plan], starts: datetime) -> list[ScheduledEntry]:
+    """The commands like the last planned one that would run during its while.
+
+    One that ends a while still ahead stays: without it the device would stay on.
+    """
+    end, new = planned[-1].entry, {plan.entry.id for plan in planned}
+    of_device = [entry for entry in schedule.pending()
+                 if entry.kind == COMMAND and entry.id not in new and _target(entry.arguments) == _target(end.arguments)]
+    next_start = min((entry.run_at for entry in of_device if entry.tool != end.tool and entry.run_at > end.run_at),
+                     default=None)
+    return [entry for entry in of_device
+            if (entry.tool, entry.arguments) == (end.tool, end.arguments) and entry.run_at > starts
+            and (next_start is None or entry.run_at < next_start)]
+
+
+def _tool_arguments(scheduling: Scheduling, asked: Mapping[str, Any]) -> dict[str, Any]:
+    """The intent's slots as arguments of its tool."""
+    arguments = dict(asked["arguments"])
+    tool = scheduling.tools.get(asked["tool"])
+    if tool is not None and "name" in arguments and "domain" not in tool.parameters.schema:
+        # The intents take a domain with a name, some of the tools do not. Nothing else is left out: a command without
+        # its name would be one for every device.
+        arguments.pop("domain", None)
+    return arguments
+
+
+def _command(
+    scheduling: Scheduling, asked: Mapping[str, Any], previous: datetime | None, context: llm.LLMContext
+) -> ScheduledEntry:
+    """The entry for one command of a call, `previous` being when the one before it runs; ToolError if it cannot run."""
+    tool = scheduling.tools.get(asked["tool"])
     if tool is None:
-        raise ToolError(f"There is no tool '{args['tool']}'. Give the name of one of your tools.")
+        raise ToolError(f"There is no tool '{asked['tool']}'. Give the name of one of your tools.")
+    if tool.annotations.read_only:
+        raise ToolError(f"{tool.name} only reads, and nobody would hear its answer later: tell the user you cannot.")
     # Checked and stored as the call will run, so a repeat that writes a list as text is still the same call.
-    arguments = lists_unquoted(tool.parameters, args.get("arguments") or {})
+    arguments = lists_unquoted(tool.parameters, asked.get("arguments") or {})
     try:
         tool.parameters(arguments)
     except probatio.Invalid as err:
-        raise ToolError(f"The arguments do not fit {tool.name}: {err}") from err
+        raise ToolError(f"The arguments do not fit {tool.name}: {err}.") from err
     assert tool.api_id is not None  # Scheduling.tools holds only tools of an API
-    command = ScheduledEntry(
-        id=uuid.uuid4().hex[:6], kind=COMMAND, created=dt_util.utcnow(), run_at=_run_at(args), asked=_asked(args),
-        tool=tool.name, api_id=tool.api_id, api_tool=tool.tool.name, arguments=arguments, language=context.language,
-        device_id=context.device_id, user_id=_user_id(context),
+    counted_from = previous if asked.get("counts_from") == PREVIOUS else None
+    return ScheduledEntry(
+        id=uuid.uuid4().hex[:6], kind=COMMAND, created=dt_util.utcnow(), run_at=_run_at(asked, counted_from),
+        asked=_asked(asked) + (f" from {PREVIOUS}" if counted_from else ""), tool=tool.name, api_id=tool.api_id,
+        api_tool=tool.tool.name, arguments=arguments, language=context.language, device_id=context.device_id,
+        user_id=_user_id(context),
     )
-    if (same := scheduling.schedule.scheduled_like(command)) is not None:
-        return f"Already scheduled for {_when(same)}, id {same.id}. Nothing was done now."
-    await scheduling.schedule.async_add(command)
-    return f"Scheduled for {_when(command)}, id {command.id}. Nothing was done now."
 
 
 async def start_timer(_hass: HomeAssistant, scheduling: Scheduling, args: ToolArgs, context: llm.LLMContext) -> str:
@@ -388,6 +522,51 @@ def _listed(command: ScheduledEntry) -> str:
     return f"id {command.id}: {_when(command)} ({time_left(command)} left), {command.tool} {_arguments(command)}"
 
 
+def _planned(asked: list[Mapping[str, Any]], commands: list[ScheduledEntry]) -> tuple[list[str], str]:
+    """Several commands of a call, numbered, each with its time as the reply says it, and what to do with the times.
+
+    The times are the stored ones, so a delay the model misread shows.
+    """
+    # For all or for none: beside a command with a clock time the model makes one up for a command without.
+    by_clock = any(
+        "at" in given or command.run_at - commands[0].created >= CLOCK_FROM
+        for given, command in zip(asked, commands, strict=True)
+    )
+    lines = []
+    for place, (given, command) in enumerate(zip(asked, commands, strict=True)):
+        said = [] if "at" in given else [_delay(commands, place, given.get("counts_from") == PREVIOUS)]
+        said += [_clock(command.run_at)] if by_clock else []
+        lines.append(f"{place + 1}. {command.tool} {_arguments(command)}, id {command.id}: {', '.join(said)}")
+    times = ["delay"] * any("at" not in given for given in asked) + ["clock time"] * by_clock
+    return lines, SAY_THE_TIMES.format(given=" and ".join(times))
+
+
+def _delay(commands: list[ScheduledEntry], place: int, after_previous: bool) -> str:
+    """How long after now a command runs, or after the one before it: the one it counts from or its device's last."""
+    command = commands[place]
+    before = place - 1 if place and after_previous else next(
+        (number for number in reversed(range(place)) if _target(commands[number].arguments) == _target(command.arguments)), None
+    )
+    if before is None or commands[before].run_at > command.run_at:
+        return f"in {in_words(command.run_at - command.created)}"
+    return f"{in_words(command.run_at - commands[before].run_at)} " + (
+        "later" if before == place - 1 else f"after command {before + 1}"
+    )
+
+
+def _target(arguments: Mapping[str, Any]) -> list[Any]:
+    """What an intent's arguments say it acts on."""
+    return [arguments.get(key) for key in ("name", "area", "floor")]
+
+
+def _clock(when: datetime) -> str:
+    """The local clock time in minutes: "at 18:30", "tomorrow at 06:30", "on Saturday 2030-01-19 at 06:30"."""
+    local = dt_util.as_local(when)
+    days = (local.date() - dt_util.now().date()).days
+    day = {0: "", 1: "tomorrow "}.get(days, f"on {WEEKDAYS[local.weekday()]} {local:%Y-%m-%d} ")
+    return f"{day}at {local:%H:%M}"
+
+
 def _where(hass: HomeAssistant, entry: ScheduledEntry, asking_device: str | None) -> str:
     """Where the entry was set, as the asking device sees it."""
     if entry.device_id is None:
@@ -400,26 +579,23 @@ def _where(hass: HomeAssistant, entry: ScheduledEntry, asking_device: str | None
 
 def time_left(command: ScheduledEntry) -> str:
     """The time until the entry runs: "1 h 5 min 3 s", "45 s"."""
-    seconds = max(0, round((command.run_at - dt_util.utcnow()).total_seconds()))
-    hours, rest = divmod(seconds, 3600)
-    minutes, seconds = divmod(rest, 60)
-    parts = [f"{hours} h" if hours else "", f"{minutes} min" if minutes else "", f"{seconds} s" if seconds else ""]
-    return " ".join(part for part in parts if part) or "0 s"
+    return fmt_length(command.run_at - dt_util.utcnow())
 
 
-def _run_at(args: ToolArgs) -> datetime:
-    """The UTC time the command runs, from exactly one of in_seconds and at."""
+def _run_at(args: Mapping[str, Any], counted_from: datetime | None = None) -> datetime:
+    """The UTC time the entry runs, from exactly one of in_seconds (counted from now or `counted_from`) and at."""
     if ("in_seconds" in args) == ("at" in args):
-        raise ToolError("Give exactly one of in_seconds and at.")
+        raise ToolError("Give exactly one of in_seconds and at. What is to happen now is a call of its own tool.")
     if "in_seconds" in args:
-        return dt_util.utcnow() + timedelta(seconds=args["in_seconds"])
-    run_at = dt_util.as_utc(_clock_time(args["at"]))
+        run_at = (counted_from or dt_util.utcnow()) + timedelta(seconds=args["in_seconds"])
+    else:
+        run_at = dt_util.as_utc(_clock_time(args["at"]))
     if run_at - dt_util.utcnow() > MAX_DELAY:
-        raise ToolError(f"'{args['at']}' is more than {MAX_DELAY.days} days ahead.")
+        raise ToolError(f"'{_asked(args)}' is more than {MAX_DELAY.days} days ahead.")
     return run_at
 
 
-def _asked(args: ToolArgs) -> str:
+def _asked(args: Mapping[str, Any]) -> str:
     """The time as the model gave it."""
     return f"in_seconds={args['in_seconds']}" if "in_seconds" in args else f"at={args['at']}"
 
@@ -457,26 +633,35 @@ def _arguments(command: ScheduledEntry) -> str:
 _IN_SECONDS = probatio.All(probatio.Coerce(int), probatio.Range(min=1, max=int(MAX_DELAY.total_seconds())))
 _AT_DESCRIPTION = "Local time HH:MM, the next time it comes; YYYY-MM-DDTHH:MM for another day"
 
+_COMMAND = probatio.Schema({
+    probatio.Required("tool", description="The tool to call later, by its name"): str,
+    probatio.Optional("arguments", description="The tool's arguments, as you would give them now"): dict,
+    probatio.Optional("in_seconds", description=(
+        "The delay in seconds, as the user says it: 10 minutes is 600"
+    )): _IN_SECONDS,
+    probatio.Optional("counts_from", description=(
+        f"What the delay counts from. {PREVIOUS}: said after an earlier command ('and off again after 2 minutes', '2 "
+        "minutes later'). now: said from now ('in 2 minutes')"
+    )): probatio.In(["now", PREVIOUS]),
+    probatio.Optional("at", description=_AT_DESCRIPTION): str,
+})
+
 SPECS: tuple[ToolSpec[Scheduling], ...] = (
     ToolSpec(
         name=SCHEDULE_TOOL,
         description=(
             "Run a command later instead of now: after a delay or at a clock time ('turn off the TV in 30 minutes', "
-            "'turn on the fan at 15:30', a sleep timer). Give the tool you would call now, its arguments, and exactly "
-            "one of in_seconds or at. One call per command. in_seconds counts from now, but a time the user gives "
-            "after an earlier command counts from that command, so add the two: 'on in 10 seconds and off again "
-            "after 30 seconds' is in_seconds 10 and 40, and the light stays on for 30 seconds. 'Turn on the fan for "
-            "10 minutes' is the fan's tool now and its off command in 600 seconds. Nothing runs now: tell the user "
-            "when it will run."
+            "'turn on the fan at 15:30', a sleep timer). Give the commands in the order they run, all of one request "
+            "in one call; each with the tool you would call now, its arguments, and either in_seconds with "
+            "counts_from, or at. Give each delay as the user says it, the times are added up for you: 'on in 10 "
+            f"seconds and off again after 2 minutes' is 10 from now, then 120 from {PREVIOUS}. What runs now stays out "
+            "of here: 'turn on the fan for 10 minutes' is the fan's own tool now, and in here its off command alone, "
+            "600 seconds from now. Nothing runs now: tell the user when it will run."
         ),
         parameters=probatio.Schema({
-            probatio.Required("tool", description="The tool to call later, by its name"): str,
-            probatio.Optional("arguments", description="The tool's arguments, as you would give them now"): dict,
-            probatio.Optional("in_seconds", description=(
-                "Seconds from now until this command runs, the user's times added up: 'on in 10 seconds and off "
-                "again after 2 minutes' is 10 for on and 130 for off. 10 minutes is 600"
-            )): _IN_SECONDS,
-            probatio.Optional("at", description=_AT_DESCRIPTION): str,
+            probatio.Required("commands", description="The commands for later, in the order they run"): probatio.All(
+                [_COMMAND], probatio.Length(min=1)
+            ),
         }),
         run=schedule_command,
     ),

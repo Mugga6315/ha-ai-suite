@@ -100,13 +100,15 @@
               "name": "Tools",
               "description": "What the text model can do and look up.",
               "data": {
-                "llm_hass_api": "LLM APIs",
+                "own_tools": "From AI Suite",
+                "llm_hass_api": "From other integrations",
                 "hidden_tools": "Tools left out",
                 "parallel_tool_calls": "Allow parallel tool calls"
               },
               "data_description": {
-                "llm_hass_api": "The sets of tools the model may use, such as Assist (devices), AI Suite (its tool sets) and Second Brain (memory).",
-                "hidden_tools": "Tools the model does not get. The list shows the tools of the saved APIs: after changing the APIs, save and open again. Tools AI Suite replaces with its own are left out already.",
+                "own_tools": "What the model may use of the parts added on the AI Suite entry. Ticked, the agent's text model reads what they return, such as your notes with Memory. Only an agent with Memory ticked follows your household rules.",
+                "llm_hass_api": "The sets of tools of Home Assistant and other integrations the model may use, such as Device control, which switches and reads your devices.",
+                "hidden_tools": "Tools the model does not get. The list shows the tools of what is saved above: after changing that, save and open again. Tools AI Suite replaces with its own are left out already.",
                 "parallel_tool_calls": "The model may call several tools in one round. Off: one tool per round."
               }
             },
@@ -177,13 +179,15 @@
               "name": "Tools",
               "description": "What the text model can do and look up.",
               "data": {
-                "llm_hass_api": "LLM APIs",
+                "own_tools": "From AI Suite",
+                "llm_hass_api": "From other integrations",
                 "hidden_tools": "Tools left out",
                 "parallel_tool_calls": "Allow parallel tool calls"
               },
               "data_description": {
-                "llm_hass_api": "The sets of tools the model may use, such as Assist (devices), AI Suite (its tool sets) and Second Brain (memory).",
-                "hidden_tools": "Tools the model does not get. The list shows the tools of the saved APIs: after changing the APIs, save and open again. Tools AI Suite replaces with its own are left out already.",
+                "own_tools": "What the model may use of the parts added on the AI Suite entry. Ticked, the agent's text model reads what they return, such as your notes with Memory. Only an agent with Memory ticked follows your household rules.",
+                "llm_hass_api": "The sets of tools of Home Assistant and other integrations the model may use, such as Device control, which switches and reads your devices.",
+                "hidden_tools": "Tools the model does not get. The list shows the tools of what is saved above: after changing that, save and open again. Tools AI Suite replaces with its own are left out already.",
                 "parallel_tool_calls": "The model may call several tools in one round. Off: one tool per round."
               }
             },
@@ -245,6 +249,16 @@
         "store_info": {
           "title": "Existing store found",
           "description": "The folder already holds a memory store: {found}.\n\nAI Suite uses these files as they are. Submit to continue."
+        },
+        "agents": {
+          "title": "Which agents use it?",
+          "description": "You can change this later in each agent's settings, under Tools.",
+          "data": {
+            "agents": "Agents"
+          },
+          "data_description": {
+            "agents": "A ticked agent's text model may call these tools and reads what they return. Untick an agent whose model runs in the cloud if that should stay at home. Only a ticked agent follows your household rules."
+          }
         }
       },
       "error": {
@@ -281,6 +295,16 @@
           "data_description": {
             "unexposed_entities": "On: the history tools may read any entity Home Assistant records, also the ones not exposed to voice assistants. Off: only exposed entities."
           }
+        },
+        "agents": {
+          "title": "Which agents use it?",
+          "description": "You can change this later in each agent's settings, under Tools.",
+          "data": {
+            "agents": "Agents"
+          },
+          "data_description": {
+            "agents": "A ticked agent's text model may call these tools and reads what they return. Untick an agent whose model runs in the cloud if that should stay at home."
+          }
         }
       },
       "abort": {
@@ -313,6 +337,16 @@
           },
           "data_description": {
             "default_calendar": "Optional. The calendar a new entry goes to when the request names none. Empty: the only exposed calendar that can take new entries; with several, the assistant asks which one."
+          }
+        },
+        "agents": {
+          "title": "Which agents use it?",
+          "description": "You can change this later in each agent's settings, under Tools.",
+          "data": {
+            "agents": "Agents"
+          },
+          "data_description": {
+            "agents": "A ticked agent's text model may call these tools and reads what they return. Untick an agent whose model runs in the cloud if that should stay at home."
           }
         }
       },
@@ -400,6 +434,16 @@
             "emby_api_key": "From the Emby dashboard, under API Keys.",
             "wake_entities": "The players woken and started before playback, through the Android TV integration (ADB). Empty: any Android TV."
           }
+        },
+        "agents": {
+          "title": "Which agents use it?",
+          "description": "You can change this later in each agent's settings, under Tools.",
+          "data": {
+            "agents": "Agents"
+          },
+          "data_description": {
+            "agents": "A ticked agent's text model may call these tools and reads what they return. Untick an agent whose model runs in the cloud if that should stay at home."
+          }
         }
       },
       "error": {
@@ -419,26 +463,26 @@
       "step": {
         "user": {
           "title": "Self-improvement",
-          "description": "Reviews each turn the text model answers and notes misfires and detours. A nightly pass turns repeated notes into rules the assistant reads on every turn. Costs one background-model request per reviewed turn.",
+          "description": "Reviews each turn the text model answers and notes misfires and detours. A nightly pass turns repeated notes into rules the assistant reads on every turn. Costs one background-model request per reviewed turn.\n\nRules it learned before stay in use without it: [look through them](/ai_suite).",
           "data": {
             "self_improve_effort": "Thinking effort",
             "learn_time": "Time of the nightly pass"
           },
           "data_description": {
             "self_improve_effort": "How long the background model thinks per review and in the nightly pass. Higher is more thorough and slower.",
-            "learn_time": "When the notes are turned into rules. The pass also runs on demand with the action ai_suite.learn."
+            "learn_time": "When the notes are turned into suggested rules. The pass also runs on demand with the action ai_suite.learn."
           }
         },
         "reconfigure": {
           "title": "Self-improvement",
-          "description": "Reviews each turn the text model answers and notes misfires and detours. A nightly pass turns repeated notes into rules the assistant reads on every turn.",
+          "description": "Reviews each turn the text model answers and notes misfires and detours. A nightly pass turns repeated notes into rules the assistant reads on every turn.\n\n**[Look through the learned rules](/ai_suite)**: suggested, in use and rejected.",
           "data": {
             "self_improve_effort": "Thinking effort",
             "learn_time": "Time of the nightly pass"
           },
           "data_description": {
             "self_improve_effort": "How long the background model thinks per review and in the nightly pass. Higher is more thorough and slower.",
-            "learn_time": "When the notes are turned into rules. The pass also runs on demand with the action ai_suite.learn."
+            "learn_time": "When the notes are turned into suggested rules. The pass also runs on demand with the action ai_suite.learn."
           }
         }
       },
@@ -482,8 +526,8 @@
       "description": "These areas hold no device the decision model can use, while devices that carry their name are in another area or in none:\n\n{areas}\n\nA request that names such an area finds no device in it. If the area is the same room as the one that holds the devices, move them into it, or delete it and add its name as an alias of that area (Settings > Areas, labels & zones). If it is a room of its own, ignore this issue."
     },
     "no_agent_selected": {
-      "title": "No conversation agent is using Second Brain",
-      "description": "Memory is set up, but no conversation agent uses Second Brain, so the assistant has no access to your notes and cannot remember anything.\n\nOpen the agent's settings (Settings > Devices & services > AI Suite, Configure on the agent) and tick **Second Brain** under Tools > LLM APIs."
+      "title": "No conversation agent uses Memory",
+      "description": "Memory is set up, but no conversation agent uses it, so the assistant has no access to your notes and cannot remember anything.\n\nOpen the agent's settings (Settings > Devices & services > AI Suite, Configure on the agent) and tick **Memory** under Tools > From AI Suite."
     },
     "calendars_not_exposed": {
       "title": "Calendars are not exposed to the assistant",
@@ -500,6 +544,14 @@
     "memory_api_taken": {
       "title": "Memory is off: another integration serves its LLM API",
       "description": "The LLM API `{api_id}` is already served, most likely by the separate Second Brain integration. AI Suite's memory replaces it: remove the Second Brain integration, then reload AI Suite."
+    },
+    "learned_rules": {
+      "title": "Learned rules wait for your answer ({count})",
+      "description": "The assistant learned rules from its mistakes, and {count} of them wait for your answer. A new rule counts only once you accept it.\n\nLook through them on the [Learned rules page]({page}). If you ignore this notice, nothing changes and the rules keep waiting there."
+    },
+    "rule_not_compiled": {
+      "title": "A household rule cannot be prepared for the decision model",
+      "description": "These rules could not be translated for the decision model, although AI Suite tried repeatedly:\n\n{rules}\n\nUntil they are, every request goes to the text model, which is slower. The rules are in `memories/rules.md` in the store. AI Suite tries again while you use the assistant, and this issue goes away once every rule is translated or gone."
     }
   },
   "selector": {
@@ -569,11 +621,11 @@
   "services": {
     "consolidate": {
       "name": "Consolidate memories",
-      "description": "Runs the librarian now: merges the raw memories into curated wiki pages and moves misfiled facts out of the rules. New memories wait until it finishes, up to 10 minutes on a slow model. Returns a summary of what it changed. Fails when the model gives no usable plan or one past the limits."
+      "description": "Runs the librarian now: merges the raw memories into curated wiki pages and moves misfiled facts out of the rules. Returns a summary of what it changed. Fails when the model gives no usable plan or one past the limits."
     },
     "learn": {
       "name": "Learn from failures",
-      "description": "Runs the self-improvement pass now: turns a repeated pattern in failures.md into a rule in self_improving.md, retracts learned rules that went wrong, and marks what it handled. Returns a summary of what it changed. Fails when the model gives no usable plan or one past the limits."
+      "description": "Runs the self-improvement pass now: turns a repeated pattern in failures.md into a suggested rule, questions learned rules that went wrong, and marks what it handled. Nothing changes in use until you answer on the Learned rules page (Settings > Devices & services > AI Suite, Configure on Self-improvement). Returns a summary of what it suggests. Fails when the model gives no usable plan or one past the limits."
     }
   }
 }

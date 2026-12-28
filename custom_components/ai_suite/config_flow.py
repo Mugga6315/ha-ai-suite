@@ -39,6 +39,7 @@ from homeassistant.helpers.selector import (
 from .agent.settings import (
     CONF_HIDDEN_TOOLS,
     CONF_MAX_HISTORY,
+    CONF_OWN_TOOLS,
     CONF_PARALLEL_TOOL_CALLS,
     CONF_REASONING_EFFORT,
     CONF_SEND_REASONING,
@@ -51,6 +52,7 @@ from .agent.settings import (
     THINKING_ON,
 )
 from .agent.tools import HA_TIMER_TOOLS, AgentAPI, plain_name
+from .agent.turn import tool_sources
 from .brain import features
 from .brain.const import SUBENTRY_MEMORY
 from .brain.memory_flow import MemoryFlow
@@ -82,6 +84,7 @@ from .monitor.const import (
     HTTP_TIMEOUT_SECONDS,
     INGEST_TURNS_PATH,
 )
+from .own_tools import offered, own_apis
 from .servers import ServerError, decision_api_url, list_models, models_or_empty
 from .tools import sets as tool_sets
 
@@ -106,6 +109,7 @@ MONITOR_SCHEMA = probatio.Schema(
 class AiSuiteConfigFlow(ConfigFlow, domain=DOMAIN):
     """Set up AI Suite: the decision server and the LLM server."""
     VERSION = 1
+    MINOR_VERSION = 2
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Ask for the two servers."""
@@ -244,9 +248,11 @@ class ConversationAgentFlow(ConfigSubentryFlow):
                 probatio.Required(CONF_SEND_REASONING, default=default(CONF_SEND_REASONING, True)): BooleanSelector(),
             })),
             probatio.Required(SECTION_TOOLS): section(probatio.Schema({
+                **self._own_tools_field(values),
                 probatio.Optional(CONF_LLM_HASS_API, description=suggested(CONF_LLM_HASS_API)): SelectSelector(
                     SelectSelectorConfig(options=[SelectOptionDict(value=api.id, label=api.name)
-                                                  for api in llm.async_get_apis(self.hass)],
+                                                  for api in llm.async_get_apis(self.hass)
+                                                  if api.id not in own_apis(self._get_entry())],
                                          multiple=True, mode=SelectSelectorMode.LIST)
                 ),
                 probatio.Optional(CONF_HIDDEN_TOOLS, description=suggested(CONF_HIDDEN_TOOLS)): SelectSelector(
@@ -264,6 +270,19 @@ class ConversationAgentFlow(ConfigSubentryFlow):
                     NumberSelectorConfig(min=0, max=100, step=1, mode=NumberSelectorMode.BOX)
                 ),
             }), {"collapsed": True}),
+        }
+
+    def _own_tools_field(self, values: dict[str, Any]) -> dict:
+        """The ticks for Memory and the tool sets, under their names on the entry; none while it has neither."""
+        own = [SelectOptionDict(value=subentry.subentry_type, label=subentry.title)
+               for subentry in offered(self._get_entry())]
+        if not own:
+            return {}
+        ticked = [option["value"] for option in own if option["value"] in (values.get(CONF_OWN_TOOLS) or ())]
+        return {
+            probatio.Optional(CONF_OWN_TOOLS, description={"suggested_value": ticked}): SelectSelector(
+                SelectSelectorConfig(options=own, multiple=True, mode=SelectSelectorMode.LIST)
+            )
         }
 
     def _other_agents(self) -> list[SelectOptionDict]:
@@ -305,13 +324,12 @@ class ConversationAgentFlow(ConfigSubentryFlow):
         return {"base": "decider_cannot_connect"}
 
     async def _tool_names(self, values: dict[str, Any]) -> list[str]:
-        """The tool names the model sees with the agent's saved APIs, and the ones already left out.
+        """The tool names the model sees with the agent's saved tool sets, and the ones already left out.
 
-        The APIs chosen in the open form are not known yet. The tools AI Suite replaces are absent already.
+        The ones chosen in the open form are not known yet. The tools AI Suite replaces are absent already.
         """
         hidden = list(values.get(CONF_HIDDEN_TOOLS) or ())
-        available = {api.id for api in llm.async_get_apis(self.hass)}
-        sources = [api for api in values.get(CONF_LLM_HASS_API) or () if api in available]
+        sources = tool_sources(self.hass, values.get(CONF_OWN_TOOLS) or (), values.get(CONF_LLM_HASS_API) or ())
         if not sources:
             return hidden
         context = llm.LLMContext(platform=DOMAIN, context=Context(), language=self.hass.config.language,
@@ -319,11 +337,11 @@ class ConversationAgentFlow(ConfigSubentryFlow):
         try:
             instance = await AgentAPI(self.hass, "settings", sources).async_get_api_instance(context)
         except Exception:  # any integration's API can raise anything here; the form must still open
-            _LOGGER.warning("could not list the tools of %s", sources, exc_info=True)
+            _LOGGER.warning("could not list the tools of %s", [api.name for api in sources], exc_info=True)
             return hidden
         # HA's timer tools are never the agent's (agent/tools.py HA_TIMER_TOOLS): nothing to leave out.
-        offered = {tool.name for tool in instance.tools if plain_name(tool.name) not in HA_TIMER_TOOLS}
-        return sorted(offered | set(hidden))
+        tool_names = {tool.name for tool in instance.tools if plain_name(tool.name) not in HA_TIMER_TOOLS}
+        return sorted(tool_names | set(hidden))
 
 
 def _flatten(user_input: dict[str, Any]) -> dict[str, Any]:

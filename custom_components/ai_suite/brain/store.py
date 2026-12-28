@@ -12,6 +12,7 @@ import subprocess
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.util.file import write_utf8_file_atomic
 
 from ..languages import ascii_spelling
 from .const import (
@@ -28,24 +29,26 @@ from .const import (
     SEARCH_SCORE_HEADING,
     SEARCH_SCORE_TAG,
 )
+from .failures import FAILURES_FILE, FailureLog
+from .learned_rules import (
+    LEARNED_HEADING,
+    SELF_IMPROVING_FILE,
+    has_room_for,
+    learned_in_prompt,
+    learned_rules_of,
+    learned_text,
+    with_replaced_rules,
+)
+from .note_text import (
+    clean_lines,
+    clip,
+    clip_rules,
+    make_frontmatter,
+    parse_frontmatter,
+    read_or_empty,
+    strip_bullet_prefix,
+)
 from .rule_compiler import COMPILER_VERSION
-
-
-def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """Parse YAML-like frontmatter from markdown text."""
-    body = text
-    front = {}
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            raw = text[4:end]
-            body = text[end + 5 :]
-            for line in raw.splitlines():
-                m = re.match(r"(\w+):\s*(.+)", line)
-                if m:
-                    front[m.group(1)] = m.group(2).strip()
-    return front, body
-
 
 # Store machinery, not knowledge: INDEX.md is generated, CONSOLIDATE.md is a copy of the librarian's prompt that older
 # versions wrote into the store.
@@ -65,10 +68,10 @@ _LOG_FILE = "log.md"
 _RULES_FILE = "rules.md"
 # A git call that takes longer hangs (a lock file, a stalled share): it is given up so the store lock is freed.
 GIT_TIMEOUT_SECONDS = 30
-_FAILURES_FILE = "failures.md"
-# self_improving.md holds auto-learned rules; it is injected into every prompt
-# like rules.md, so searching it would surface it against itself.
-SELF_IMPROVING_FILE = "self_improving.md"
+# suggestions.md: learned rules that wait for the user's answer (suggestions.py). No prompt, index or search shows it.
+_SUGGESTIONS_FILE = "suggestions.md"
+# Both quote what people said. Git keeps a line for good, so it never gets these files.
+_NOT_IN_GIT = (FAILURES_FILE, _SUGGESTIONS_FILE)
 # not_a_defect.md is the human's veto over the self-improver: nothing listed is flagged again or learned from.
 # Written by hand only, no agent writes here.
 _NOT_A_DEFECT_FILE = "not_a_defect.md"
@@ -77,7 +80,14 @@ COMPILED_RULES_FILE = "rules.compiled.json"
 # Indexed and readable, not searchable: a changelog matches every query and buries real notes; failures.md is the
 # self-improver's input, not knowledge.
 _UNSEARCHABLE = {
-    _LOG_FILE, _FAILURES_FILE, SELF_IMPROVING_FILE, _NOT_A_DEFECT_FILE,
+    _LOG_FILE, FAILURES_FILE, SELF_IMPROVING_FILE, _NOT_A_DEFECT_FILE, _SUGGESTIONS_FILE,
+}
+
+# Not in the index, whose space in every prompt is small: the first three are in every prompt already, the last two are
+# never for answering.
+_NOT_INDEXED = {
+    Path("CORE.md"), *(Path("memories", name) for name in (_RULES_FILE, SELF_IMPROVING_FILE, _NOT_A_DEFECT_FILE)),
+    Path(_SUGGESTIONS_FILE),
 }
 
 # Seeded once, then owned by the human. The header explains the file to whoever
@@ -95,13 +105,6 @@ case, in plain words - say what the assistant did and why it is fine.
 - Repeating a tool call the user explicitly asked to repeat ("check again") is
   correct, not a redundant call.
 """
-# failures.md is never pruned, it is the debugging record: handled entries are marked, and the marker keeps them out
-# of the nightly prompt so the file grows without the prompt.
-_ACK_MARKER = "[ack "
-
-_LINE_CRUFT = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:[+-]\d{2}:\d{2}|Z)?\s+)?"
-)
 
 # [[target]] or [[target|alias]]: search follows them one hop, capped so a hub note cannot flood the results.
 _WIKILINK = re.compile(r"\[\[([^\]|#\n]+)")
@@ -111,24 +114,6 @@ _MAX_LINKED = 5
 def word_in(word: str, text: str) -> bool:
     """Whole-word match: a short word inside a longer one does not count."""
     return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text) is not None
-
-
-def _clean_lines(text: str) -> list[str]:
-    """Strip model-supplied bullets/timestamps; store adds its own format."""
-    lines = [_LINE_CRUFT.sub("", line, count=1).strip() for line in text.splitlines()]
-    return [line for line in lines if line]
-
-
-def strip_bullet_prefix(text: str) -> str:
-    """Drop a leading '- ' and timestamp."""
-    return _LINE_CRUFT.sub("", text, count=1).strip()
-
-
-def _clip(text: str, limit: int, what: str) -> str:
-    """Truncate to a char budget and say so."""
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}\n[... {len(text) - limit} more chars of {what} not shown]"
 
 
 def _commit_message(subject: str, why: str = "") -> str:
@@ -158,19 +143,6 @@ def _subcommand(args: tuple[str, ...]) -> str:
     return args[0] if args else ""
 
 
-def _make_frontmatter(title: str, tags: list[str], load_when: str = "") -> str:
-    lines = ["---"]
-    lines.append(f"title: {title}")
-    # A YAML list, not a bare string: `tags: a, b` is ONE tag containing a comma
-    # and a space, an invalid tag name. `[a, b]` is two tags.
-    lines.append(f"tags: [{', '.join(tags)}]")
-    if load_when:
-        lines.append(f"load_when: {load_when}")
-    lines.append(f"created: {datetime.now(UTC).isoformat()}")
-    lines.append("---\n")
-    return "\n".join(lines)
-
-
 class Store:
     """The markdown store: notes, memories, rules and the wiki, in a git repository. Every write is a commit."""
 
@@ -197,9 +169,7 @@ class Store:
         self._index_chars = index_chars
         self._note_chars = note_chars
         self._lock = asyncio.Lock()
-        # failures.md alone: written by voice turns and the review, which must not wait for a nightly job's store
-        # lock, and rewritten by the learner when it marks entries as handled.
-        self._failures_lock = asyncio.Lock()
+        self.failures = FailureLog(hass, self._root)
         self._git_available = False  # looked up in async_setup
         self._rules_listeners: list[Callable[[], None]] = []
 
@@ -240,6 +210,11 @@ class Store:
         return self._root
 
     @property
+    def rules_chars(self) -> int:
+        """How much of rules.md, and of the learned rules, a prompt shows."""
+        return self._rules_chars
+
+    @property
     def compiled_rules_path(self) -> Path:
         """rules.md as compiled for decision agents."""
         return self._memories / COMPILED_RULES_FILE
@@ -255,16 +230,35 @@ class Store:
             LOGGER.warning("git not found; AI writes will not be committed")
             return
         if (self._root / ".git").exists():
+            self._keep_out_of_git()
             return
         self._git("init")
+        self._keep_out_of_git()
         self._git("add", "-A")
         self._git(
             "-c", f"user.name={self._git_name}", "-c", f"user.email={self._git_email}",
             "commit", "--allow-empty", "-m", "chore: initialize second brain store",
         )
 
+    def _keep_out_of_git(self) -> None:
+        """Have git leave out the files that quote people, also where an earlier version committed them.
+
+        That is a commit of its own: reverting another one must not bring an old file back over the current one.
+        """
+        ignored = self._root / ".gitignore"
+        lines = ignored.read_text(encoding="utf-8").splitlines() if ignored.exists() else []
+        if missing := [f"/{name}" for name in _NOT_IN_GIT if f"/{name}" not in lines]:
+            ignored.write_text("\n".join([*lines, *missing, ""]), encoding="utf-8")
+        if self._run_git("ls-files", "--", *_NOT_IN_GIT):
+            self._git("rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--", *_NOT_IN_GIT)
+            self._commit_sync("chore: notes that quote people leave git")
+
     def _git(self, *args: str) -> bool:
-        """One git command in the store; False, with a warning, when it fails or hangs."""
+        """Whether one git command in the store succeeded."""
+        return self._run_git(*args) is not None
+
+    def _run_git(self, *args: str) -> bytes | None:
+        """What one git command in the store printed; None, with a warning, when it fails or hangs."""
         command = ["git", "-c", f"safe.directory={self._root}", *args]
         try:
             result = subprocess.run(
@@ -272,14 +266,14 @@ class Store:
             )
         except (subprocess.TimeoutExpired, OSError) as err:
             LOGGER.warning("git %s failed: %s", _subcommand(args), err)
-            return False
+            return None
         if result.returncode != 0:
             LOGGER.warning(
                 "git %s failed (%s): %s", _subcommand(args), result.returncode,
                 result.stderr.decode(errors="replace").strip(),
             )
-            return False
-        return True
+            return None
+        return result.stdout
 
     def _search_sync(self, query: str) -> list[dict]:
         """Scored scan of all .md files, then one hop along [[wikilinks]]."""
@@ -298,7 +292,7 @@ class Store:
             except (OSError, UnicodeDecodeError) as err:
                 LOGGER.debug("search skips %s: %s", fpath, err)
                 continue
-            front, body = _parse_frontmatter(text)
+            front, body = parse_frontmatter(text)
             rel = str(fpath.relative_to(self._root))
             stem = fpath.stem.lower()
             # A [[link]] must resolve to the curated page, not the raw memory, and rglob order is arbitrary: wiki/
@@ -369,7 +363,7 @@ class Store:
                 raise ValueError(f"Path traversal denied: {path}")
             if not target.is_file():
                 raise FileNotFoundError(f"Note not found: {path}")
-            return _clip(
+            return clip(
                 target.read_text(encoding="utf-8"), self._note_chars, path
             )
 
@@ -417,8 +411,15 @@ class Store:
         """Write a note (consolidator use). No commit — caller commits in batch."""
         await self._hass.async_add_executor_job(self._write_note_sync, path, content)
 
-    def _clear_memory_lines_sync(self, path: str, containing: str) -> int:
-        """Remove bullets containing a substring from a memory file. Returns lines removed."""
+    async def async_clear_bullets(self, path: str, bullets: set[str]) -> int:
+        """Clear exactly these lines from a memory file. Returns lines removed.
+
+        No lock, no commit, no index: the caller holds async_locked() and commits once at the end. Called bare it would
+        race a voice add_memory; use async_forget there.
+        """
+        return await self._hass.async_add_executor_job(self._clear_bullets_sync, path, bullets)
+
+    def _clear_bullets_sync(self, path: str, bullets: set[str]) -> int:
         mem_root = (self._memories).resolve()
         target = (self._root / path).resolve()
         if not target.is_relative_to(mem_root):
@@ -431,12 +432,8 @@ class Store:
         if not target.exists():
             return 0
         text = target.read_text(encoding="utf-8")
-        needle = containing.lower()
         original_lines = text.splitlines(keepends=True)
-        kept = [
-            line for line in original_lines
-            if not (line.lstrip().startswith("- ") and needle in line.lower())
-        ]
+        kept = [line for line in original_lines if line.rstrip("\r\n") not in bullets]
         removed = len(original_lines) - len(kept)
         remaining_bullets = sum(1 for line in kept if line.lstrip().startswith("- "))
         if remaining_bullets:
@@ -445,16 +442,6 @@ class Store:
             target.unlink()
         return removed
 
-    async def async_clear_memory(self, path: str, containing: str) -> int:
-        """Clear matching bullets from a memory file (consolidator use).
-
-        No lock, no commit, no index: the caller holds async_locked() and commits once at the end. Called bare it would
-        race a voice add_memory; use async_forget there.
-        """
-        return await self._hass.async_add_executor_job(
-            self._clear_memory_lines_sync, path, containing
-        )
-
     def _append_log_sync(self, entry: str) -> None:
         """Append one dated entry to log.md (consolidator use). No commit."""
         path = self._root / "log.md"
@@ -462,7 +449,7 @@ class Store:
         if not path.exists():
             # The index routes on load_when, so the log has to say what it is for.
             path.write_text(
-                _make_frontmatter(
+                make_frontmatter(
                     "log",
                     ["log"],
                     load_when=(
@@ -479,87 +466,6 @@ class Store:
         """Record what changed, so a session can start from the delta."""
         await self._hass.async_add_executor_job(self._append_log_sync, entry)
 
-    def _record_failure_sync(self, tool: str, detail: str) -> None:
-        path = self._root / _FAILURES_FILE
-        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
-        detail = " ".join(detail.split())
-        if not path.exists():
-            path.write_text(
-                _make_frontmatter(
-                    "failures",
-                    ["failures"],
-                    load_when=(
-                        "the user asks why an answer failed, or what the "
-                        "assistant has been getting wrong"
-                    ),
-                ),
-                encoding="utf-8",
-            )
-        with path.open("a", encoding="utf-8") as f:
-            f.write(f"- {stamp} {tool}: {detail}\n")
-
-    async def async_record_failure(self, tool: str, detail: str) -> None:
-        """Note a tool call that could not be answered.
-
-        No commit: a failed voice turn must not cost a git write; the next real write picks the file up.
-        """
-        try:
-            async with self._failures_lock:
-                await self._hass.async_add_executor_job(self._record_failure_sync, tool, detail)
-        except OSError:  # never let bookkeeping break a tool's own error path
-            LOGGER.exception("could not record failure for %s", tool)
-
-    async def async_read_failures(self, only_open: bool = True) -> str:
-        """failures.md as text. The learner's input.
-
-        `only_open` hides entries already marked as handled, so a fixed mistake is not learned from twice.
-        """
-        def _read():
-            path = self._root / _FAILURES_FILE
-            if not path.exists():
-                return ""
-            text = path.read_text(encoding="utf-8")
-            if not only_open:
-                return text
-            kept = [
-                line
-                for line in text.splitlines(keepends=True)
-                if not (line.startswith("- ") and _ACK_MARKER in line)
-            ]
-            return "".join(kept)
-
-        return await self._hass.async_add_executor_job(_read)
-
-    async def async_acknowledge_failure(self, containing: str, note: str) -> int:
-        """Mark the failures matching `containing` as handled. Never deletes.
-
-        Returns how many entries were marked; each keeps its text and gains `[ack <date>: <note>]`.
-        """
-        def _ack() -> int:
-            path = self._root / _FAILURES_FILE
-            if not path.exists():
-                return 0
-            needle = containing.lower()
-            stamp = datetime.now(UTC).strftime("%Y-%m-%d")
-            clean_note = " ".join(note.split()) or "handled"
-            out, marked = [], 0
-            for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
-                if (
-                    line.startswith("- ")
-                    and _ACK_MARKER not in line
-                    and needle in line.lower()
-                ):
-                    out.append(f"{line.rstrip()} {_ACK_MARKER}{stamp}: {clean_note}]\n")
-                    marked += 1
-                else:
-                    out.append(line)
-            if marked:
-                path.write_text("".join(out), encoding="utf-8")
-            return marked
-
-        async with self._failures_lock:
-            return await self._hass.async_add_executor_job(_ack)
-
     async def async_add_rule(self, text: str) -> bool:
         """Append one rule to rules.md. Returns False if it is already there.
 
@@ -567,7 +473,7 @@ class Store:
         rule is absent from INDEX.md until the next nightly pass.
         """
         def _add() -> bool:
-            text_clean = " ".join(_clean_lines(text))
+            text_clean = " ".join(clean_lines(text))
             if not text_clean:
                 return False
             path = self._memories / _RULES_FILE
@@ -582,37 +488,74 @@ class Store:
         return added
 
     async def async_add_self_improving_rule(self, text: str) -> bool:
-        """Append one auto-learned rule to self_improving.md. False if duplicate.
+        """Append one learned rule to self_improving.md. False if it is empty, or beyond what a prompt shows.
 
-        No commit: the learner holds async_locked() and commits at the end.
+        No commit: the caller holds async_locked() and commits at the end.
         """
         def _add() -> bool:
-            text_clean = " ".join(_clean_lines(text))
+            text_clean = " ".join(clean_lines(text))
             if not text_clean:
                 return False
             path = self._memories / SELF_IMPROVING_FILE
-            if path.exists() and _has_bullet(path, text_clean):
+            if not has_room_for(text_clean, read_or_empty(path), self._rules_chars):
                 return False
             self._append_bullet("self_improving", text_clean)
             return True
 
         return await self._hass.async_add_executor_job(_add)
 
-    async def async_read_not_a_defect(self) -> str:
-        """not_a_defect.md as text: the human's list of accepted behaviour."""
-        def _read():
-            path = self._memories / _NOT_A_DEFECT_FILE
-            return path.read_text(encoding="utf-8") if path.exists() else ""
+    async def async_replace_self_improving_rules(self, rules: set[str], new: str | None = None) -> bool:
+        """Take rules, as learned_rules_of() reads them, out of self_improving.md, `new` in the place of the first.
+
+        One write, so all of it happens or nothing. False, and nothing done, when the rules would grow beyond what a
+        prompt shows. No commit: the caller holds the lock.
+        """
+        def _replace() -> bool:
+            path = self._memories / SELF_IMPROVING_FILE
+            text = path.read_text(encoding="utf-8")
+            changed = with_replaced_rules(text, rules, new)
+            if len(learned_text(changed)) > max(self._rules_chars, len(learned_text(text))):
+                return False
+            if learned_text(changed):
+                write_utf8_file_atomic(str(path), changed)
+            else:
+                path.unlink()
+            return True
+
+        return await self._hass.async_add_executor_job(_replace)
+
+    async def async_read_rule_history(self) -> str:
+        """Git's record of the commits that changed the learned rules, oldest first; empty without git.
+
+        Each commit: a NUL, its day, its parents, a line break, and its diff of all files without context lines.
+        """
+        def _read() -> str:
+            if not self._git_available:
+                return ""
+            log = self._run_git(
+                "log", "--reverse", "--format=%x00%as %P", "--patch", "--unified=0", "--no-color", "--no-ext-diff",
+                "--no-renames", "--full-diff", "--", f"memories/{SELF_IMPROVING_FILE}",
+            )
+            return log.decode(errors="replace") if log is not None else ""
 
         return await self._hass.async_add_executor_job(_read)
+
+    async def async_read_suggestions(self) -> str:
+        """suggestions.md as text; empty while there is none."""
+        return await self._hass.async_add_executor_job(read_or_empty, self._root / _SUGGESTIONS_FILE)
+
+    async def async_write_suggestions(self, text: str) -> None:
+        """Replace suggestions.md. No commit: the caller holds async_locked()."""
+        path = self._root / _SUGGESTIONS_FILE
+        await self._hass.async_add_executor_job(write_utf8_file_atomic, str(path), text)
+
+    async def async_read_not_a_defect(self) -> str:
+        """not_a_defect.md as text: the human's list of accepted behaviour."""
+        return await self._hass.async_add_executor_job(read_or_empty, self._memories / _NOT_A_DEFECT_FILE)
 
     async def async_read_self_improving(self) -> str:
         """self_improving.md as text, so the learner can retract stale rules."""
-        def _read():
-            path = self._memories / SELF_IMPROVING_FILE
-            return path.read_text(encoding="utf-8") if path.exists() else ""
-
-        return await self._hass.async_add_executor_job(_read)
+        return await self._hass.async_add_executor_job(read_or_empty, self._memories / SELF_IMPROVING_FILE)
 
     @asynccontextmanager
     async def async_locked(self) -> AsyncGenerator[None]:
@@ -649,11 +592,13 @@ class Store:
         path = self._memories / f"{slug}.md"
         bullet = f"- {_bullet_prefix(slug)}{text}\n"
         if path.exists():
+            # A file edited by hand may lack its last line break: the bullet would become part of that line.
+            unfinished = not path.read_bytes().endswith((b"\n", b"\r")) and path.stat().st_size > 0
             with path.open("a", encoding="utf-8") as f:
-                f.write(bullet)
+                f.write(f"\n{bullet}" if unfinished else bullet)
         else:
             path.write_text(
-                _make_frontmatter(slug, [slug]) + bullet, encoding="utf-8"
+                make_frontmatter(slug, [slug]) + bullet, encoding="utf-8"
             )
 
     def _topic_slug_sync(self, topic: str | None) -> str:
@@ -667,7 +612,7 @@ class Store:
 
     def _add_memory_sync(self, text: str, topic: str | None, why: str = "") -> str:
         slug = self._topic_slug_sync(topic)
-        text = " ".join(_clean_lines(text))
+        text = " ".join(clean_lines(text))
         path = self._memories / f"{slug}.md"
         # Models often send the same tool call twice in a turn, and a duplicate breaks rules triage: every snippet
         # identifying it matches two bullets, so the move is refused as ambiguous.
@@ -681,11 +626,7 @@ class Store:
 
     async def async_read_rules(self) -> str:
         """rules.md as text. Read-only input for the consolidator's triage pass."""
-        def _read():
-            path = self._memories / _RULES_FILE
-            return path.read_text(encoding="utf-8") if path.exists() else ""
-
-        return await self._hass.async_add_executor_job(_read)
+        return await self._hass.async_add_executor_job(read_or_empty, self._memories / _RULES_FILE)
 
     async def async_move_rule(self, containing: str, to_topic: str) -> str:
         """Move one bullet out of rules.md into a normal memory topic.
@@ -719,7 +660,7 @@ class Store:
             raise ValueError(
                 f"{len(matches)} rules contain {containing!r} - be more specific"
             )
-        body = _LINE_CRUFT.sub("", matches[0], count=1).strip()
+        body = strip_bullet_prefix(matches[0])
 
         # Write first, read back, only then remove. Reverse that order and a
         # rejected write silently deletes a rule.
@@ -754,7 +695,7 @@ class Store:
     def _update_sync(self, topic: str, text: str, why: str = "") -> str:
         slug = self._topic_slug_sync(topic)
         path = self._memories / f"{slug}.md"
-        lines = _clean_lines(text)
+        lines = clean_lines(text)
         if slug == "rules":
             self._refuse_learned_rules(lines, path)
         if path.exists():
@@ -766,7 +707,7 @@ class Store:
                     "or use forget with 'containing'."
                 )
             old_texts = [
-                _LINE_CRUFT.sub("", line, count=1).strip()
+                strip_bullet_prefix(line)
                 for line in old.splitlines()
                 if line.lstrip().startswith("- ")
             ]
@@ -793,7 +734,7 @@ class Store:
                 )
         prefix = _bullet_prefix(slug)
         bullets = "".join(f"- {prefix}{line}\n" for line in lines)
-        path.write_text(_make_frontmatter(slug, [slug]) + bullets, encoding="utf-8")
+        path.write_text(make_frontmatter(slug, [slug]) + bullets, encoding="utf-8")
         self._generate_index_sync()
         self._commit_sync(_commit_message(f"update({slug}): {text[:60]}", why))
         return slug
@@ -806,9 +747,10 @@ class Store:
         learned = self._memories / SELF_IMPROVING_FILE
         if not learned.exists():
             return
+        known = {_norm_text(strip_bullet_prefix(rule)) for rule in learned_rules_of(learned.read_text(encoding="utf-8"))}
         copied = [
             line for line in lines
-            if _has_bullet(learned, line)
+            if _norm_text(line) in known
             and not (rules.exists() and _has_bullet(rules, line))
         ]
         if copied:
@@ -863,18 +805,16 @@ class Store:
 
     def _generate_index_sync(self) -> None:
         lines = ["# INDEX\n\n"]
-        for fpath in sorted(self._root.rglob("*.md")):
-            if fpath.name in _MACHINERY_FILES:
-                continue
-            if _is_hidden(fpath.relative_to(self._root)):
+        for fpath in sorted(self._root.rglob("*.md"), key=self._index_order):
+            rel = fpath.relative_to(self._root)
+            if fpath.name in _MACHINERY_FILES or rel in _NOT_INDEXED or _is_hidden(rel):
                 continue
             try:
                 text = fpath.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as err:
                 LOGGER.debug("index skips %s: %s", fpath, err)
                 continue
-            front, _ = _parse_frontmatter(text)
-            rel = str(fpath.relative_to(self._root))
+            front, _ = parse_frontmatter(text)
             title = front.get("title", fpath.stem)
             tags = _tags_of(front)
             mtime = datetime.fromtimestamp(
@@ -887,6 +827,11 @@ class Store:
                 entry += f"\n  load when: {load_when}"
             lines.append(entry + "\n")
         (self._root / "INDEX.md").write_text("".join(lines), encoding="utf-8")
+
+    def _index_order(self, path: Path) -> tuple[int, Path]:
+        """The curated wiki first, the store's own records last: a prompt shows only the index's start."""
+        rel = path.relative_to(self._root)
+        return {"wiki": 0, "memories": 1}.get(rel.parts[0], 2), rel
 
     def _commit_sync(self, message: str, name: str | None = None, email: str | None = None) -> None:
         if not self._git_available:
@@ -903,7 +848,7 @@ class Store:
         rules = self._memories / _RULES_FILE
         if not rules.exists():
             return []
-        body = _parse_frontmatter(rules.read_text(encoding="utf-8"))[1]
+        body = parse_frontmatter(rules.read_text(encoding="utf-8"))[1]
         return [strip_bullet_prefix(line) for line in body.splitlines() if line.lstrip().startswith("- ")]
 
     def _write_noting_told_rules(self, topic: str | None, told_in: str | None, write, *args) -> str:
@@ -994,33 +939,29 @@ class Store:
             core = self._root / "CORE.md"
             if core.exists():
                 parts.append(
-                    _clip(core.read_text(encoding="utf-8"), self._core_chars, "CORE.md")
+                    clip(core.read_text(encoding="utf-8"), self._core_chars, "CORE.md")
                 )
             rules = self._memories / _RULES_FILE
             if rules.exists():
                 parts.append(
                     "## Active rules - always follow these when answering:\n"
-                    + _clip(
+                    + clip_rules(
                         # Body only: the frontmatter is bookkeeping and would cost prompt budget on every turn.
-                        _parse_frontmatter(rules.read_text(encoding="utf-8"))[1],
+                        parse_frontmatter(rules.read_text(encoding="utf-8"))[1],
                         self._rules_chars,
                         "rules.md - shorten rules.md to see them",
                     )
                 )
-            learned = self._memories / "self_improving.md"
+            learned = self._memories / SELF_IMPROVING_FILE
             if learned.exists():
                 parts.append(
-                    "## Learned rules (auto, from past turns) - follow these too:\n"
-                    + _clip(
-                        _parse_frontmatter(learned.read_text(encoding="utf-8"))[1],
-                        self._rules_chars,
-                        "self_improving.md",
-                    )
+                    f"{LEARNED_HEADING} - follow these too:\n"
+                    + learned_in_prompt(learned.read_text(encoding="utf-8"), self._rules_chars)
                 )
             idx = self._root / "INDEX.md"
             if idx.exists():
                 parts.append(
-                    _clip(idx.read_text(encoding="utf-8"), self._index_chars, "INDEX.md")
+                    clip(idx.read_text(encoding="utf-8"), self._index_chars, "INDEX.md")
                 )
             parts.append(
                 f"Memory tools: {PROMPT_MARKER}; read_note reads one; "

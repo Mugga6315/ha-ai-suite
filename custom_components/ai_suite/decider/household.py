@@ -15,6 +15,19 @@ ANSWER, NAME, REQUEST, PENDING = "answer", "name", "request", "pending"
 ANY_DEVICE = "any"
 _EFFECT_FIELDS = frozenset({"media_type", "name", "action", "limit"})
 _LIMIT_FIELDS = frozenset({"slot", "min", "max"})
+# By a rule's request, the actions that may reach the same end: the rule covers them too.
+_ALSO_REACHED_BY = {
+    "open": {"set_position", "unlock"},
+    "close": {"set_position", "lock"},
+    "set_position": {"open", "close"},
+    "turn_on": {"set_brightness", "set_temperature", PLAY},
+    "turn_off": {"set_brightness", "set_temperature"},
+    "set_volume": {"volume_up", "volume_down"},
+    "mute": {"set_volume", "volume_down"},
+    "unmute": {"set_volume", "volume_up"},
+    PLAY: {"resume"},
+}
+_OPEN, _CLOSED = 100, 0  # a cover's position, as HA counts it
 _VALUE_SLOTS = frozenset(action.value_slot for action in ACTIONS.values() if action.value_slot)
 # Which way an action turns a device. A rule's action replaces only one of its own way ("close" → "lock"), never the
 # other ("unlock" → "lock": a rule triggered by a door's name would lock the door for a request to unlock it).
@@ -80,6 +93,15 @@ class Household:
         return tuple(rule for rule in self.rules if rule.kind == PENDING)
 
     @property
+    def uncompiled_reason(self) -> str:
+        """Why a request is handed off while a rule is pending, with every rule: which of them it touches is unknown.
+
+        Whoever answers may have no memory, so this can be all it learns of the rules.
+        """
+        rules = sorted(self.rules, key=lambda rule: rule.kind != PENDING)
+        return f"a household rule is not compiled yet: {' | '.join(rule.text for rule in rules)} (follow each that applies)"
+
+    @property
     def text(self) -> str:
         """Every rule's text, as bullets (the media question reads them: decision.with_rules)."""
         return "\n".join(f"- {rule.text}" for rule in self.rules)
@@ -98,17 +120,29 @@ class Household:
         return found
 
     def triggered(self, text: str) -> Rule | None:
-        """The request rule whose trigger words are all in the text."""
-        return next((rule for rule in self._requests() if trigger_fires(rule.triggers, text)), None)
+        """The first request rule whose trigger words are all in the text."""
+        return next(iter(self.all_triggered(text)), None)
 
-    def in_scope(self, request: str, device_kind: str | None, room_named: bool) -> Rule | None:
-        """The request rule about this kind of request, whatever its words."""
-        for rule in self._requests():
-            for scope in rule.scopes:
-                if scope.request == request and scope.device_kind in (ANY_DEVICE, device_kind) and \
-                        not (scope.only_without_room and room_named):
-                    return rule
-        return None
+    def all_triggered(self, text: str) -> list[Rule]:
+        """The request rules whose trigger words are all in the text."""
+        return [rule for rule in self._requests() if trigger_fires(rule.triggers, text)]
+
+    def all_in_scope(self, request: str, device_kinds: set[str], room_named: bool) -> list[Rule]:
+        """The request rules about this kind of request, whatever its words, for a device of any of the kinds."""
+        return [rule for rule in self._requests() if any(
+            request in {scope.request, *_ALSO_REACHED_BY.get(scope.request, ())} and scope.device_kind in {ANY_DEVICE, *device_kinds}
+            and not (scope.only_without_room and room_named)
+            for scope in rule.scopes
+        )]
+
+    def note_beside(self, text: str, reason: str) -> str | None:
+        """The request rules a hand-off's reason does not quote and that may cover the text; None for none.
+
+        A scope counts without a check: a hand-off can come before anything tells what kind of request it is.
+        """
+        rules = [rule.text for rule in self._requests()
+                 if (rule.scopes or trigger_fires(rule.triggers, text)) and rule.text not in reason]
+        return f"Household rules (follow each that applies): {' | '.join(rules)}" if rules else None
 
     def _requests(self) -> list[Rule]:
         return [rule for rule in self.rules if rule.kind == REQUEST]
@@ -135,6 +169,22 @@ def _rule(raw: dict[str, Any]) -> Rule:
         return Rule(str(raw.get("text", raw)) if isinstance(raw, dict) else str(raw), PENDING)
 
 
+def covered_by(rules: list[Rule]) -> HandOff:
+    """The hand-off of a request under rules, one of which code cannot follow; it quotes them all."""
+    return HandOff(f"a household rule covers it: {' | '.join(rule.text for rule in rules)}")
+
+
+def follow_all(rules: list[Rule], text: str, language: str | None, filled: Form) -> Form:
+    """The form with the effect of every rule that covers the request (follow); HandOff when two set different actions."""
+    if any(rule.effect is None for rule in rules):
+        raise covered_by(rules)
+    if len({rule.effect.action for rule in rules if rule.effect is not None and rule.effect.action is not None}) > 1:
+        raise HandOff(f"two household rules set different actions: {' / '.join(rule.text for rule in rules)}")
+    for rule in rules:
+        filled = follow(rule, text, language, filled)
+    return filled
+
+
 def follow(rule: Rule, text: str, language: str | None, filled: Form) -> Form:
     """The form with the rule's effect in place of the decider's answers.
 
@@ -143,7 +193,7 @@ def follow(rule: Rule, text: str, language: str | None, filled: Form) -> Form:
     """
     effect = rule.effect
     if effect is None:
-        raise HandOff(f"a household rule covers it: {rule.text}")
+        raise covered_by([rule])
     if effect.media_type is not None:
         if filled.action != PLAY or filled.media is None:
             raise HandOff(f"a household rule's media type, the request plays nothing: {rule.text}")
@@ -178,11 +228,16 @@ def _same_way(ruled: str, decided: str, text: str) -> bool:
 
 
 def _within(limit: Limit, filled: Form) -> bool:
-    slot = ACTIONS[filled.action].value_slot if filled.action in ACTIONS else None
-    value = filled.value
+    sets = next(name for name, action in ACTIONS.items() if action.value_slot == limit.slot)
+    if filled.action not in {sets, *_ALSO_REACHED_BY.get(sets, ())}:
+        return False
+    if filled.action == "volume_up":  # the level it starts from is unknown
+        return limit.max is None
+    if filled.action == "volume_down":
+        return limit.min is None
+    value = {"open": _OPEN, "close": _CLOSED}.get(filled.action, filled.value)
     return (
-        slot == limit.slot and value is not None
-        and (limit.min is None or value >= limit.min) and (limit.max is None or value <= limit.max)
+        value is not None and (limit.min is None or value >= limit.min) and (limit.max is None or value <= limit.max)
     )
 
 

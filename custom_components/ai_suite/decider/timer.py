@@ -2,6 +2,7 @@
 
 from itertools import pairwise
 import re
+from typing import NamedTuple
 
 from ..languages import LANGUAGES, alternatives, pattern
 from .decision import spelled_out
@@ -36,18 +37,45 @@ _FILLERS = [language.timers.filler for language in LANGUAGES.values()]
 _WORDS = re.compile(r"\w+")
 
 
+class Duration(NamedTuple):
+    """A duration of a text: where it stands and how long it is."""
+
+    start: int
+    end: int
+    seconds: int
+
+
+def names_a_timer(text: str) -> bool:
+    """Whether a word of the text is one for a timer."""
+    return any(_TIMER_WORD.fullmatch(word) for word in _WORDS.findall(text))
+
+
+def has_duration(text: str) -> bool:
+    """Whether a text whose numbers are digits (spelled_out) says how long something is."""
+    return _PART.search(text) is not None
+
+
+def only_duration(text: str) -> Duration:
+    """The one duration of a text whose numbers are digits (spelled_out); HandOff for none or several."""
+    parts = list(_PART.finditer(text))
+    if not parts:
+        raise HandOff("timer: no duration in the text")
+    if not all(_one_duration(text, before, after) for before, after in pairwise(parts)):
+        raise HandOff("timer: several durations in the text")
+    seconds = round(sum(_count(part) * _UNIT_SECONDS[_unit(part)] for part in parts))
+    if seconds < 1:
+        raise HandOff("timer: no time to run")
+    return Duration(parts[0].start(), parts[-1].end(), seconds)
+
+
 def timer_seconds(text: str) -> int:
     """How long the timer the text asks for runs, in seconds.
 
     HandOff unless the text only starts one timer: a word for a timer, one duration, beside them only filler.
     """
     text = spelled_out(text)
-    parts = list(_PART.finditer(text))
-    if not parts:
-        raise HandOff("timer: no duration in the text")
-    if not all(_one_duration(text, before, after) for before, after in pairwise(parts)):
-        raise HandOff("timer: several durations in the text")
-    beside = _WORDS.findall(f"{text[:parts[0].start()]} {text[parts[-1].end():]}".lower())
+    duration = only_duration(text)
+    beside = _WORDS.findall(f"{text[:duration.start]} {text[duration.end:]}".lower())
     others = [word for word in beside if not _TIMER_WORD.fullmatch(word)]
     if len(others) == len(beside):
         raise HandOff("timer: no word for a timer in the text")
@@ -55,10 +83,7 @@ def timer_seconds(text: str) -> int:
     unknown = min(([word for word in others if word not in filler] for filler in _FILLERS), key=len)
     if unknown:
         raise HandOff(f"timer: {unknown[0]!r} may name it or ask for more")
-    seconds = round(sum(_count(part) * _UNIT_SECONDS[_unit(part)] for part in parts))
-    if seconds < 1:
-        raise HandOff("timer: no time to run")
-    return seconds
+    return duration.seconds
 
 
 def _one_duration(text: str, before: re.Match[str], after: re.Match[str]) -> bool:

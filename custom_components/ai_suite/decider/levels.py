@@ -17,6 +17,7 @@ _COMPARATIVES = {UP: re.compile(rf"\b{_HIGHER}\b", re.IGNORECASE), DOWN: re.comp
 _OTHER_WAYS = {UP: pattern(lambda language: rf"\b(?:{language.levels.up})\b"),
                DOWN: pattern(lambda language: rf"\b(?:{language.levels.down})\b")}
 _MORE = alternatives(lambda language: language.levels.more)
+_PARTLY = re.compile(rf"\b(?:{alternatives(lambda language: language.levels.partly)}|{_MORE})\b", re.IGNORECASE)
 _OPEN_WAY = re.compile(rf"\b{_MORE}\b", re.IGNORECASE)
 _HALF = pattern(lambda language: language.requests.half)
 _AT = re.compile(rf"\b{alternatives(lambda language: language.levels.at)}\s+{_NUMBER}", re.IGNORECASE)
@@ -47,6 +48,16 @@ def step_of(text: str) -> int:
     if not level and len(ways) == 1 and (_BY.search(text) or (comparatives and _AMOUNT_THEN_COMPARATIVE.search(text))):
         return ways.pop()
     raise HandOff("level: the number may be the level or an amount to change it by")
+
+
+def says_a_comparative(text: str) -> bool:
+    """Whether the text asks for more or less of something: brighter, warmer, quieter."""
+    return any(words.search(text) for words in _COMPARATIVES.values())
+
+
+def says_partly(text: str) -> bool:
+    """Whether the text asks for a part of the way without a number: a bit, a little more."""
+    return _PARTLY.search(text) is not None
 
 
 def level_stated(text: str) -> bool:

@@ -3,6 +3,8 @@
   "name": "AI Suite",
   "after_dependencies": [
     "assist_pipeline",
+    "frontend",
+    "panel_custom",
     "recorder"
   ],
   "codeowners": [
@@ -11,6 +13,7 @@
   "config_flow": true,
   "dependencies": [
     "conversation",
+    "http",
     "intent"
   ],
   "documentation": "https://github.com/Mugga6315/ha-ai-suite",
@@ -22,5 +25,5 @@
     "demoji>=1.1.0"
   ],
   "single_config_entry": true,
-  "version": "0.2.4"
+  "version": "0.3.0"
 }
